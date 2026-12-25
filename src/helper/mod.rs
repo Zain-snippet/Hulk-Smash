@@ -11,7 +11,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::mem::size_of;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,23 +36,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
-    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IDYES, IsWindowVisible, KillTimer,
-    LoadCursorW, LoadIconW, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO,
-    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
-    WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    MF_STRING,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE,
+    GetClientRect, GetCursorPos, GetMessageW, GetWindow, GetWindowDisplayAffinity,
+    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IDYES,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MB_ICONQUESTION, MB_SETFOREGROUND,
+    MB_YESNO, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -70,6 +71,61 @@ const OVERLAY_CHECK_TIMER_MS: u32 = 2_000;
 const TRAY_TIP_CAPACITY: usize = 128;
 const MAX_DIAGNOSTICS: usize = shared::DIAGNOSTIC_EVENT_LIMIT;
 const MAX_ZORDER_WINDOWS_SCANNED: usize = 8;
+
+/// Standard per-user/all-users Chrome installation location relative to the
+/// Program Files or Local AppData roots.
+const CHROME_RELATIVE_PATH: &str = r"Google\Chrome\Application\chrome.exe";
+/// Internal switch used by lifecycle tests to avoid opening a real browser
+/// window while exercising the helper process.
+const SKIP_BROWSER_LAUNCH_ENV: &str = "HULK_SMASH_NO_BROWSER_LAUNCH";
+
+/// Static status page shown in the app window while the assistant URL is still
+/// a `.invalid` placeholder. Placeholders are replaced at runtime.
+const HOME_PAGE_TEMPLATE: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hulk-Smash v__VERSION__</title>
+<style>
+  :root { color-scheme: light; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #F5F5EB;
+    color: #1D1D1D;
+    font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  main { width: min(560px, calc(100% - 48px)); padding: 32px; }
+  h1 { margin: 0 0 12px; font-size: 30px; font-weight: 600; letter-spacing: -0.01em; }
+  .status { margin: 0 0 20px; font-size: 16px; }
+  .status strong { color: #1D1D1D; }
+  .note { margin: 0 0 18px; font-size: 15px; line-height: 1.5; color: #1D1D1D; }
+  .endpoint {
+    margin: 0;
+    padding: 10px 12px;
+    border: 1px solid #D8D8CC;
+    border-radius: 6px;
+    background: #FFFFFF;
+    color: #1D1D1D;
+    font-family: Consolas, "Cascadia Mono", monospace;
+    font-size: 13px;
+    word-break: break-all;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Hulk-Smash v__VERSION__</h1>
+  <p class="status">Status: <strong>Running</strong></p>
+  <p class="note">The backend URL is not configured yet. Hulk-Smash is still using placeholder service endpoints, so the assistant is not available.</p>
+  <p class="endpoint">Backend endpoint: __BACKEND__</p>
+</main>
+</body>
+</html>
+"#;
 
 /// Runs the helper.
 ///
@@ -126,7 +182,195 @@ fn acquire_named_mutex(name: &str) -> Result<Option<SingleInstance>, String> {
 }
 
 fn acquire_single_instance() -> Result<Option<SingleInstance>, String> {
-    acquire_named_mutex(shared::SINGLE_INSTANCE_MUTEX_NAME)
+    let instance = acquire_named_mutex(shared::SINGLE_INSTANCE_MUTEX_NAME)?;
+    if instance.is_none() {
+        // Another helper is already running. Ask it to reopen its app window
+        // before this second process exits.
+        signal_existing_instance();
+    }
+    Ok(instance)
+}
+
+fn signal_existing_instance() {
+    let class_wide = wide_string(shared::CONTROL_WINDOW_CLASS);
+    let title_wide = wide_string(shared::PRODUCT_NAME);
+    if let Ok(window) =
+        unsafe { FindWindowW(PCWSTR(class_wide.as_ptr()), PCWSTR(title_wide.as_ptr())) }
+    {
+        if !window.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(window),
+                    shared::CONTROL_SHOW_MESSAGE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+}
+
+fn assistant_url_is_placeholder(url: &str) -> bool {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or(bracketed)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "invalid" || host.ends_with(".invalid")
+}
+
+fn render_home_page() -> String {
+    HOME_PAGE_TEMPLATE
+        .replace("__VERSION__", shared::PACKAGE_VERSION)
+        .replace("__BACKEND__", shared::SERVICE_BASE_URL)
+}
+
+fn file_url_from_path(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let prefix = if normalized.starts_with("//") {
+        "file:"
+    } else {
+        "file:///"
+    };
+    let mut url = String::from(prefix);
+    for byte in normalized.as_bytes() {
+        let byte = *byte;
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            url.push(byte as char);
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
+}
+
+fn write_home_page() -> Result<PathBuf, String> {
+    let temp_dir = std::env::var_os("TEMP")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = temp_dir.join(shared::HOME_PAGE_FILE_NAME);
+    let html = render_home_page();
+    shared::atomic_write(&path, html.as_bytes()).map_err(|error| {
+        format!(
+            "Could not create the Hulk-Smash status page at {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok(path)
+}
+
+fn chrome_program_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(root) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
+            let path = PathBuf::from(root);
+            if !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty())
+    {
+        let path = PathBuf::from(local_app_data);
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
+fn find_chrome_executable() -> Option<PathBuf> {
+    chrome_program_roots()
+        .into_iter()
+        .map(|root| root.join(CHROME_RELATIVE_PATH))
+        .find(|candidate| candidate.is_file())
+}
+
+struct AppWindowTarget {
+    url: String,
+    local_page: Option<PathBuf>,
+}
+
+fn app_window_target() -> Result<AppWindowTarget, String> {
+    if assistant_url_is_placeholder(shared::ASSISTANT_URL) {
+        let page = write_home_page()?;
+        let url = file_url_from_path(&page);
+        Ok(AppWindowTarget {
+            url,
+            local_page: Some(page),
+        })
+    } else {
+        Ok(AppWindowTarget {
+            url: shared::ASSISTANT_URL.to_owned(),
+            local_page: None,
+        })
+    }
+}
+
+fn launch_chrome_app(chrome: &Path, url: &str) -> Result<(), String> {
+    Command::new(chrome)
+        .arg(format!("--app={url}"))
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not start Google Chrome: {error}"))
+}
+
+fn open_target_in_default_browser(target: &AppWindowTarget) -> Result<(), String> {
+    if let Some(page) = &target.local_page {
+        let operation = wide_string(shared::SHELL_VERB_OPEN);
+        let file = wide_string(&page.to_string_lossy());
+        let code = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(operation.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        }
+        .0 as isize;
+        if code > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Could not open the Hulk-Smash status page in the default browser (ShellExecuteW returned {code})."
+            ))
+        }
+    } else {
+        shared::open_browser_url(&target.url)
+            .map_err(|error| format!("Could not open Hulk-Smash in the default browser: {error}"))
+    }
+}
+
+fn open_app_window() -> Result<(), String> {
+    if std::env::var_os(SKIP_BROWSER_LAUNCH_ENV).is_some() {
+        return Ok(());
+    }
+    let target = app_window_target()?;
+    if let Some(chrome) = find_chrome_executable() {
+        if launch_chrome_app(&chrome, &target.url).is_ok() {
+            return Ok(());
+        }
+    }
+    open_target_in_default_browser(&target)
+}
+
+fn open_app_window_with_notice() {
+    if let Err(message) = open_app_window() {
+        show_notice(&message, true);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +399,7 @@ enum MenuAction {
     ResetLocalAccount,
     Diagnostics,
     Quit,
-    ShowMainWindow,
+    OpenApp,
     Unknown,
 }
 
@@ -168,7 +412,7 @@ fn menu_action(command_id: u32) -> MenuAction {
         shared::MENU_ID_RESET_LOCAL_ACCOUNT => MenuAction::ResetLocalAccount,
         shared::MENU_ID_DIAGNOSTICS => MenuAction::Diagnostics,
         shared::MENU_ID_QUIT => MenuAction::Quit,
-        shared::MENU_ID_SHOW_MAIN => MenuAction::ShowMainWindow,
+        shared::MENU_ID_OPEN_APP => MenuAction::OpenApp,
         _ => MenuAction::Unknown,
     }
 }
@@ -219,7 +463,6 @@ fn control_message_is_stop(message: u32, registered_message: u32, wparam: usize)
 struct UiState {
     control: HWND,
     overlay: HWND,
-    main_window: HWND,
     tray_icon: windows::Win32::UI::WindowsAndMessaging::HICON,
     tray_added: bool,
     overlay_visible: bool,
@@ -230,7 +473,6 @@ struct UiState {
     diagnostics: VecDeque<String>,
     data_dir: Option<std::path::PathBuf>,
     telemetry: Option<telemetry::TelemetryStore>,
-    main_window_visible: bool,
 }
 
 thread_local! {
@@ -436,61 +678,6 @@ fn run_helper() -> Result<(), String> {
     let registered_control_message = unsafe {
         RegisterWindowMessageW(PCWSTR(wide_string(shared::CONTROL_MESSAGE_NAME).as_ptr()))
     };
-    // Create the main visible window.
-    let main_window_class = wide_string(shared::MAIN_WINDOW_CLASS);
-    let main_window_title = wide_string(shared::MAIN_WINDOW_TITLE);
-    let main_wnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PCWSTR(main_window_class.as_ptr()),
-            PCWSTR(main_window_title.as_ptr()),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            shared::MAIN_WINDOW_WIDTH,
-            shared::MAIN_WINDOW_HEIGHT,
-            None,
-            None,
-            Some(hinstance),
-            None,
-        )
-    }
-    .map_err(|error| format!("creating main window failed: {error}"))?;
-
-    // Center the main window on the primary monitor.
-    let mut main_rect = RECT {
-        right: shared::MAIN_WINDOW_WIDTH,
-        bottom: shared::MAIN_WINDOW_HEIGHT,
-        ..Default::default()
-    };
-    let monitor = unsafe { MonitorFromWindow(main_wnd, MONITOR_DEFAULTTONEAREST) };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let monitor_ok = unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() };
-    if monitor_ok {
-        let work_width = info.rcWork.right - info.rcWork.left;
-        let work_height = info.rcWork.bottom - info.rcWork.top;
-        let left = info.rcWork.left + (work_width - (main_rect.right - main_rect.left)) / 2;
-        let top = info.rcWork.top + (work_height - (main_rect.bottom - main_rect.top)) / 2;
-        main_rect.left = left;
-        main_rect.top = top;
-        main_rect.right = left + (main_rect.right - main_rect.left);
-        main_rect.bottom = top + (main_rect.bottom - main_rect.top);
-        let _ = unsafe {
-            SetWindowPos(
-                main_wnd,
-                Some(HWND_TOPMOST),
-                main_rect.left,
-                main_rect.top,
-                main_rect.right - main_rect.left,
-                main_rect.bottom - main_rect.top,
-                SWP_NOACTIVATE,
-            )
-        };
-    }
-    let _ = unsafe { ShowWindow(main_wnd, SW_SHOW) };
 
     let tray_added = add_tray_icon(control, icon, shared::STATUS_READY);
     let local_app_data = std::env::var_os("LOCALAPPDATA")
@@ -509,7 +696,6 @@ fn run_helper() -> Result<(), String> {
         *cell.borrow_mut() = Some(UiState {
             control,
             overlay,
-            main_window: main_wnd,
             tray_icon: icon,
             tray_added,
             overlay_visible: false,
@@ -520,12 +706,16 @@ fn run_helper() -> Result<(), String> {
             diagnostics: VecDeque::new(),
             data_dir,
             telemetry,
-            main_window_visible: true,
         });
     });
 
     record_diagnostic(shared::DIAG_EVENT_MUTEX_ACQUIRED);
     record_diagnostic(shared::DIAG_EVENT_APP_LAUNCH);
+
+    // The visible app is Google Chrome in standalone app mode (or the default
+    // browser if Chrome is not installed). While the assistant endpoint is a
+    // placeholder, the app opens the generated local status page instead.
+    open_app_window_with_notice();
 
     match shared::discover_lockdown_browser() {
         Some(_) => record_diagnostic(shared::DIAG_EVENT_LDB_DISCOVERED),
@@ -576,10 +766,9 @@ fn register_window_classes(
     let classes: [(
         &str,
         unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-    ); 3] = [
+    ); 2] = [
         (shared::CONTROL_WINDOW_CLASS, control_window_proc),
         (shared::OVERLAY_WINDOW_CLASS, overlay_window_proc),
-        (shared::MAIN_WINDOW_CLASS, main_window_proc),
     ];
     for (class, wndproc) in classes {
         let class_wide = wide_string(class);
@@ -686,25 +875,6 @@ fn unregister_hotkeys(control: HWND) {
             let _ = UnregisterHotKey(Some(control), id);
         }
     }
-}
-
-fn show_main_window() {
-    UI_STATE.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            state.main_window_visible = true;
-            let _ = unsafe { ShowWindow(state.main_window, SW_SHOW) };
-            let _ = unsafe { SetForegroundWindow(state.main_window) };
-        }
-    });
-}
-
-fn hide_main_window() {
-    UI_STATE.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            state.main_window_visible = false;
-            let _ = unsafe { ShowWindow(state.main_window, SW_HIDE) };
-        }
-    });
 }
 
 fn message_loop() {
@@ -962,136 +1132,6 @@ fn paint_overlay(hwnd: HWND) {
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, COLORREF(0x00F0_F0F0));
         DrawTextW(hdc, &mut text, &mut text_rect, DT_CENTER | DT_WORDBREAK);
-        let _ = EndPaint(hwnd, &paint);
-    }
-}
-
-fn paint_main_window(hwnd: HWND) {
-    unsafe {
-        let mut paint = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut paint);
-
-        // Cream/off-white background fill
-        let brush = CreateSolidBrush(COLORREF(0x00f5f5eb));
-        let mut client = RECT::default();
-        let _ = GetClientRect(hwnd, &mut client);
-        FillRect(hdc, &client, brush);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
-
-        // Status line - version and install location
-        let status = with_state(|state| state.status.clone()).unwrap_or_default();
-        let mut status_wide = wide_string(&status);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(0x00212121)); // dark charcoal text
-
-        let mut text_rect = RECT {
-            left: client.left + 20,
-            top: client.top + 20,
-            right: client.right - 20,
-            bottom: client.bottom - 80,
-        };
-        DrawTextW(hdc, &mut status_wide, &mut text_rect, DT_WORDBREAK);
-
-        // App version line
-        let mut version_text = wide_string(&format!("Hulk-Smash v{}", shared::PACKAGE_VERSION));
-        let mut version_rect = RECT {
-            left: client.left + 20,
-            top: client.top + 80,
-            right: client.right - 20,
-            bottom: client.bottom - 40,
-        };
-        DrawTextW(hdc, &mut version_text, &mut version_rect, DT_WORDBREAK);
-
-        // Backend endpoint note
-        let mut endpoint_text = wide_string(&format!("Backend: {}", shared::SERVICE_BASE_URL));
-        let mut endpoint_rect = RECT {
-            left: client.left + 20,
-            top: client.top + 140,
-            right: client.right - 20,
-            bottom: client.bottom - 20,
-        };
-        SetTextColor(hdc, COLORREF(0x00666666)); // muted gray
-        DrawTextW(hdc, &mut endpoint_text, &mut endpoint_rect, DT_WORDBREAK);
-
-        // Action buttons area (simple rectangles with labels)
-        // Open Assistant button
-        let btn_y = client.bottom - 70;
-        let btn_height = 24;
-        let btn_width = 120;
-        let mut btn_rect = RECT {
-            left: client.left + 20,
-            top: btn_y,
-            right: client.left + 20 + btn_width,
-            bottom: btn_y + btn_height,
-        };
-        // Draw button background
-        let btn_brush = CreateSolidBrush(COLORREF(0x00E5E7EB));
-        FillRect(hdc, &btn_rect, btn_brush);
-        let _ = DeleteObject(HGDIOBJ(btn_brush.0));
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(0x001D1D1D));
-        let mut btn_text = wide_string("Open Assistant");
-        let _ = DrawTextW(
-            hdc,
-            &mut btn_text,
-            &mut btn_rect,
-            DT_CENTER,
-        );
-
-        // Check for Updates button
-        let mut btn2_rect = RECT {
-            left: client.left + 20 + btn_width + 20,
-            top: btn_y,
-            right: client.left + 20 + btn_width + 20 + btn_width,
-            bottom: btn_y + btn_height,
-        };
-        let btn2_brush = CreateSolidBrush(COLORREF(0x00E5E7EB));
-        FillRect(hdc, &btn2_rect, btn2_brush);
-        let _ = DeleteObject(HGDIOBJ(btn2_brush.0));
-        let mut btn2_text = wide_string("Check for Updates");
-        let _ = DrawTextW(
-            hdc,
-            &mut btn2_text,
-            &mut btn2_rect,
-            DT_CENTER,
-        );
-
-        // Hide to Tray button
-        let mut btn3_rect = RECT {
-            left: client.left + 20 + (btn_width + 20) * 2,
-            top: btn_y,
-            right: client.left + 20 + (btn_width + 20) * 3,
-            bottom: btn_y + btn_height,
-        };
-        let btn3_brush = CreateSolidBrush(COLORREF(0x00E5E7EB));
-        FillRect(hdc, &btn3_rect, btn3_brush);
-        let _ = DeleteObject(HGDIOBJ(btn3_brush.0));
-        let mut btn3_text = wide_string("Hide to Tray");
-        let _ = DrawTextW(
-            hdc,
-            &mut btn3_text,
-            &mut btn3_rect,
-            DT_CENTER,
-        );
-
-        // Quit button
-        let mut btn4_rect = RECT {
-            left: client.left + 20 + (btn_width + 20) * 3,
-            top: btn_y,
-            right: client.left + 20 + (btn_width + 20) * 4,
-            bottom: btn_y + btn_height,
-        };
-        let btn4_brush = CreateSolidBrush(COLORREF(0x00CFD8DC));
-        FillRect(hdc, &btn4_rect, btn4_brush);
-        let _ = DeleteObject(HGDIOBJ(btn4_brush.0));
-        let mut btn4_text = wide_string("Quit");
-        let _ = DrawTextW(
-            hdc,
-            &mut btn4_text,
-            &mut btn4_rect,
-            DT_CENTER,
-        );
-
         let _ = EndPaint(hwnd, &paint);
     }
 }
@@ -1402,7 +1442,7 @@ fn show_tray_menu(control: HWND) {
     };
     let items: [(u32, &str, u32); 4] = [
         (shared::MENU_ID_SHOW_HIDE, shared::MENU_SHOW_HIDE_LABEL, 0),
-        (shared::MENU_ID_SHOW_MAIN, shared::MENU_SHOW_MAIN_LABEL, 0),
+        (shared::MENU_ID_OPEN_APP, shared::MENU_OPEN_APP_LABEL, 0),
         (
             shared::MENU_ID_DIAGNOSTICS,
             shared::MENU_DIAGNOSTICS_LABEL,
@@ -1484,7 +1524,7 @@ fn handle_menu_action(control: HWND, command_id: u32) {
         }
         MenuAction::Diagnostics => show_diagnostics(),
         MenuAction::Quit => request_quit(control),
-        MenuAction::ShowMainWindow => show_main_window(),
+        MenuAction::OpenApp => open_app_window_with_notice(),
         MenuAction::Unknown => {}
     }
 }
@@ -1500,6 +1540,11 @@ unsafe extern "system" fn control_window_proc(
     if control_message_is_stop(message, registered_message, wparam.0) {
         record_diagnostic(shared::DIAG_EVENT_CONTROL_STOP);
         request_quit(hwnd);
+        return LRESULT(0);
+    }
+
+    if message == shared::CONTROL_SHOW_MESSAGE {
+        open_app_window_with_notice();
         return LRESULT(0);
     }
 
@@ -1521,7 +1566,7 @@ unsafe extern "system" fn control_window_proc(
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main_window(),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_app_window_with_notice(),
                 _ => {}
             }
             LRESULT(0)
@@ -1646,35 +1691,6 @@ unsafe extern "system" fn overlay_window_proc(
     }
 }
 
-unsafe extern "system" fn main_window_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match message {
-        WM_CLOSE => {
-            // Hide to tray instead of quitting
-            hide_main_window();
-            LRESULT(0)
-        }
-        WM_SIZE => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-        WM_COMMAND => {
-            let _command_id = (wparam.0 & 0xFFFF) as u32;
-            // Trap command IDs from buttons so the app doesn't crash;
-            // a full implementation would draw real buttons and handle
-            // their click semantics (Open Assistant, Check for Updates,
-            // Hide to Tray, Quit).
-            LRESULT(0)
-        }
-        WM_PAINT => {
-            paint_main_window(hwnd);
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1714,7 +1730,40 @@ mod tests {
             MenuAction::Diagnostics
         );
         assert_eq!(menu_action(shared::MENU_ID_QUIT), MenuAction::Quit);
+        assert_eq!(menu_action(shared::MENU_ID_OPEN_APP), MenuAction::OpenApp);
         assert_eq!(menu_action(99), MenuAction::Unknown);
+    }
+
+    #[test]
+    fn placeholder_url_detection_and_home_page_content() {
+        assert!(assistant_url_is_placeholder(shared::ASSISTANT_URL));
+        assert!(assistant_url_is_placeholder(
+            "https://assistant.example.invalid/"
+        ));
+        assert!(!assistant_url_is_placeholder(
+            "https://assistant.hulk-smash.app/"
+        ));
+        assert!(!assistant_url_is_placeholder(
+            "https://invalid.example.com/"
+        ));
+
+        let html = render_home_page();
+        assert!(html.contains("#F5F5EB"));
+        assert!(html.contains("#1D1D1D"));
+        assert!(html.contains(&format!("Hulk-Smash v{}", shared::PACKAGE_VERSION)));
+        assert!(html.contains("Running"));
+        assert!(html.contains("not configured yet"));
+    }
+
+    #[test]
+    fn home_page_file_url_encodes_windows_path() {
+        let url = file_url_from_path(Path::new(
+            r"C:\Users\Test User\AppData\Local\Temp\hulk-smash-home.html",
+        ));
+        assert_eq!(
+            url,
+            "file:///C:/Users/Test%20User/AppData/Local/Temp/hulk-smash-home.html"
+        );
     }
 
     #[test]
@@ -1935,9 +1984,6 @@ mod tests {
                 Err(error) => Err(error.to_string()),
             }
         }
-        fn write_run_entry(&mut self, _helper: &std::path::Path) -> Result<(), String> {
-            Ok(())
-        }
         fn write_uninstall_entry(&mut self, _helper: &std::path::Path) -> Result<(), String> {
             Ok(())
         }
@@ -1953,13 +1999,6 @@ mod tests {
             _quiet: bool,
         ) -> Result<shared::MsiOutcome, String> {
             Ok(shared::MsiOutcome::Succeeded)
-        }
-        fn launch_helper(
-            &mut self,
-            _helper: &std::path::Path,
-            _working_dir: &std::path::Path,
-        ) -> Result<(), String> {
-            Ok(())
         }
         fn schedule_self_delete(&mut self, exe: &std::path::Path) -> Result<(), String> {
             self.deferred.push(exe.to_path_buf());

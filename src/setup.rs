@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::shared::{
     self, MSG_HELPER_PAYLOAD_MISSING, MSG_INSTALL_FOLDER_FAILED, MSG_INSTALL_SUCCESS,
-    MSG_LAUNCH_FAILED, MSG_LDB_INSTALLING, MSG_LDB_MSI_FAILED_ADVICE, MSG_LDB_MSI_FAILED_PREFIX,
+    MSG_LDB_INSTALLING, MSG_LDB_MSI_FAILED_ADVICE, MSG_LDB_MSI_FAILED_PREFIX,
     MSG_LDB_MSI_LAUNCH_FAILED, MSG_LDB_MSI_MISSING, MSG_LDB_MSI_STAGE_FAILED,
     MSG_LDB_MSI_TIMED_OUT, MSG_LOCALAPPDATA_UNAVAILABLE, MSG_REGISTRATION_FAILED,
     MSG_SHORTCUT_FAILED, MSG_STAGE_FILES_FAILED, MsiOutcome, NoticeKind, SetupHost, SystemHost,
@@ -128,13 +128,11 @@ fn perform_install(
     host.create_shortcut(&start_menu_shortcut, &helper, &app, shared::PRODUCT_NAME)
         .map_err(|_| MSG_SHORTCUT_FAILED.to_owned())?;
 
-    host.write_run_entry(&helper)
-        .map_err(|_| MSG_REGISTRATION_FAILED.to_owned())?;
+    // Register the built-in uninstaller for this user. The app is intentionally
+    // not launched here: the user starts it from the Desktop or Start Menu
+    // shortcut once installation completes.
     host.write_uninstall_entry(&helper)
         .map_err(|_| MSG_REGISTRATION_FAILED.to_owned())?;
-
-    host.launch_helper(&helper, &app)
-        .map_err(|_| MSG_LAUNCH_FAILED.to_owned())?;
     Ok(())
 }
 
@@ -235,7 +233,6 @@ mod tests {
         stop_calls: usize,
         shortcut_error: bool,
         registration_error: bool,
-        launch_error: bool,
         schedule_error: bool,
         fail_delete_shortcut: bool,
         fail_delete_run: bool,
@@ -300,7 +297,6 @@ mod tests {
                 stop_calls: 0,
                 shortcut_error: false,
                 registration_error: false,
-                launch_error: false,
                 schedule_error: false,
                 fail_delete_shortcut: false,
                 fail_delete_run: false,
@@ -493,15 +489,6 @@ mod tests {
             Ok(())
         }
 
-        fn write_run_entry(&mut self, helper: &Path) -> Result<(), String> {
-            self.events.push("run-entry".to_owned());
-            if self.registration_error {
-                return Err("simulated Run registration failure".to_owned());
-            }
-            self.run_entry = Some(helper.to_path_buf());
-            Ok(())
-        }
-
         fn write_uninstall_entry(&mut self, helper: &Path) -> Result<(), String> {
             self.events.push("uninstall-entry".to_owned());
             if self.registration_error {
@@ -537,16 +524,6 @@ mod tests {
             self.msi_outcomes
                 .pop_front()
                 .unwrap_or(Ok(MsiOutcome::Succeeded))
-        }
-
-        fn launch_helper(&mut self, helper: &Path, working_dir: &Path) -> Result<(), String> {
-            self.events.push("launch".to_owned());
-            if self.launch_error {
-                return Err("simulated helper launch failure".to_owned());
-            }
-            self.helper_launches
-                .push((helper.to_path_buf(), working_dir.to_path_buf()));
-            Ok(())
         }
 
         fn schedule_self_delete(&mut self, exe: &Path) -> Result<(), String> {
@@ -601,9 +578,9 @@ mod tests {
         };
         assert_eq!(host.shortcuts.get(&desktop), Some(&expected_record));
         assert_eq!(host.shortcuts.get(&start_menu), Some(&expected_record));
-        assert_eq!(host.run_entry.as_ref(), Some(&helper));
+        assert_eq!(host.run_entry, None);
         assert_eq!(host.uninstall_entry.as_ref(), Some(&helper));
-        assert_eq!(host.helper_launches, vec![(helper, app)]);
+        assert!(host.helper_launches.is_empty());
         assert_eq!(host.self_delete_calls, Vec::<PathBuf>::new());
         assert_eq!(host.notices, vec![info(shared::MSG_INSTALL_SUCCESS)]);
         assert_eq!(
@@ -614,9 +591,7 @@ mod tests {
                 "write:102",
                 "shortcut",
                 "shortcut",
-                "run-entry",
                 "uninstall-entry",
-                "launch",
             ]
         );
     }
@@ -657,9 +632,9 @@ mod tests {
         };
         assert_eq!(host.shortcuts.get(&desktop), Some(&expected_record));
         assert_eq!(host.shortcuts.get(&start_menu), Some(&expected_record));
-        assert_eq!(host.run_entry.as_ref(), Some(&helper));
+        assert_eq!(host.run_entry, None);
         assert_eq!(host.uninstall_entry.as_ref(), Some(&helper));
-        assert_eq!(host.helper_launches, vec![(helper, app)]);
+        assert!(host.helper_launches.is_empty());
         assert_eq!(host.self_delete_calls, Vec::<PathBuf>::new());
         assert_eq!(
             host.notices,
@@ -678,9 +653,7 @@ mod tests {
                 "msi",
                 "shortcut",
                 "shortcut",
-                "run-entry",
                 "uninstall-entry",
-                "launch",
             ]
         );
     }
@@ -696,8 +669,12 @@ mod tests {
         assert!(host.installed_helper().is_file());
         assert!(host.installed_loader().is_file());
         assert_eq!(host.shortcuts.len(), 2);
-        assert_eq!(host.helper_launches.len(), 1);
-        assert_eq!(host.run_entry.as_ref(), Some(&host.installed_helper()));
+        assert!(host.helper_launches.is_empty());
+        assert!(host.run_entry.is_none());
+        assert_eq!(
+            host.uninstall_entry.as_ref(),
+            Some(&host.installed_helper())
+        );
 
         let mut enabled_host = FakeHost::new("quiet-enabled-install");
         assert!(run_install_with_ldb(true, &mut enabled_host, true));
@@ -748,9 +725,12 @@ mod tests {
         assert!(!host.events_contain("msi"));
         assert_eq!(host.notices, vec![info(shared::MSG_INSTALL_SUCCESS)]);
         assert_eq!(host.attempts(shared::RESOURCE_ID_LDB_MSI), 0);
-        assert_eq!(host.helper_launches.len(), 1);
-        assert_eq!(host.shortcuts.len(), 2);
-        assert_eq!(host.run_entry.as_ref(), Some(&host.installed_helper()));
+        assert!(host.helper_launches.is_empty());
+        assert!(host.run_entry.is_none());
+        assert_eq!(
+            host.uninstall_entry.as_ref(),
+            Some(&host.installed_helper())
+        );
         assert!(!shared::temp_msi_path(&host.temp_dir).exists());
     }
 
@@ -800,7 +780,7 @@ mod tests {
             fs::read(succeeding.installed_helper()).expect("read helper"),
             b"helper-payload"
         );
-        assert_eq!(succeeding.helper_launches.len(), 1);
+        assert!(succeeding.helper_launches.is_empty());
 
         let mut failing = FakeHost::new("retry-exhausted");
         failing
@@ -838,8 +818,8 @@ mod tests {
         assert_eq!(host.notices, vec![info(shared::MSG_INSTALL_SUCCESS)]);
         assert!(host.msi_launches.is_empty());
         assert_eq!(host.shortcuts.len(), 2);
-        assert_eq!(host.run_entry.as_ref(), Some(&host.installed_helper()));
-        assert_eq!(host.helper_launches.len(), 1);
+        assert!(host.run_entry.is_none());
+        assert!(host.helper_launches.is_empty());
         assert!(host.installed_helper().is_file());
         assert!(host.installed_loader().is_file());
         assert!(!shared::temp_msi_path(&host.temp_dir).exists());
@@ -856,7 +836,7 @@ mod tests {
         );
         assert!(enabled_host.msi_launches.is_empty());
         assert_eq!(enabled_host.shortcuts.len(), 2);
-        assert_eq!(enabled_host.helper_launches.len(), 1);
+        assert!(enabled_host.helper_launches.is_empty());
     }
 
     #[test]
@@ -887,6 +867,7 @@ mod tests {
         assert!(host.helper_launches.is_empty());
         assert!(!host.events_contain("shortcut"));
         assert!(!host.events_contain("launch"));
+        assert!(!host.events_contain("run-entry"));
 
         let mut quiet_host = FakeHost::new("msi-failure-quiet");
         quiet_host
@@ -993,8 +974,8 @@ mod tests {
         assert!(!root.exists());
         assert!(host.self_delete_calls.is_empty());
         assert!(
-            host.helper_launches.len() == 1,
-            "only install launched helper"
+            host.helper_launches.is_empty(),
+            "install must not auto-launch the helper"
         );
         assert!(
             ldb_marker.exists(),
@@ -1085,7 +1066,7 @@ mod tests {
 
         assert!(run_with_host(&[], &mut host));
         assert_eq!(host.notices, vec![info(shared::MSG_INSTALL_SUCCESS)]);
-        assert_eq!(host.helper_launches.len(), 1);
+        assert!(host.helper_launches.is_empty());
         assert_eq!(host.shortcuts.len(), 2);
 
         let args = [OsString::from("/quiet"), OsString::from("--UNINSTALL")];
@@ -1095,7 +1076,7 @@ mod tests {
             vec![info(shared::MSG_INSTALL_SUCCESS)],
             "quiet uninstall must not show a second dialog"
         );
-        assert_eq!(host.helper_launches.len(), 1);
+        assert!(host.helper_launches.is_empty());
         assert_eq!(host.stop_calls, 2);
         assert!(host.shortcuts.is_empty());
         assert!(host.run_entry.is_none());
@@ -1143,7 +1124,7 @@ mod tests {
         assert_eq!(host.attempts(shared::RESOURCE_ID_WEBVIEW2_LOADER), 0);
         assert_eq!(host.notices, vec![info(shared::MSG_INSTALL_SUCCESS)]);
         assert_eq!(host.shortcuts.len(), 2);
-        assert_eq!(host.helper_launches.len(), 1);
+        assert!(host.helper_launches.is_empty());
     }
 
     #[test]

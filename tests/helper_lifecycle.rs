@@ -92,6 +92,7 @@ fn helper_is_single_instance_and_stops_cleanly_on_control_message() {
     let profile = TempProfile::new();
     let mut first = Command::new(binary)
         .env("LOCALAPPDATA", &profile.0)
+        .env("HULK_SMASH_NO_BROWSER_LAUNCH", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -107,6 +108,7 @@ fn helper_is_single_instance_and_stops_cleanly_on_control_message() {
     // successfully without creating its own control window.
     let mut second = Command::new(binary)
         .env("LOCALAPPDATA", &profile.0)
+        .env("HULK_SMASH_NO_BROWSER_LAUNCH", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -147,6 +149,7 @@ fn helper_is_single_instance_and_stops_cleanly_on_control_message() {
     // when signalled with the shared uninstall/stop control message.
     let mut second_run = Command::new(binary)
         .env("LOCALAPPDATA", &profile.0)
+        .env("HULK_SMASH_NO_BROWSER_LAUNCH", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

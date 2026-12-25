@@ -112,6 +112,10 @@ pub const UNINSTALL_VALUE_DISPLAY_NAME: &str = "DisplayName";
 pub const UNINSTALL_VALUE_DISPLAY_VERSION: &str = "DisplayVersion";
 pub const UNINSTALL_VALUE_UNINSTALL_STRING: &str = "UninstallString";
 
+/// Local status page shown in the app window while the assistant URL is still
+/// an unconfigured placeholder. Written under `%TEMP%`.
+pub const HOME_PAGE_FILE_NAME: &str = "hulk-smash-home.html";
+
 /// Desktop and Start Menu shortcut file name.
 pub const SHORTCUT_FILE_NAME: &str = "Hulk-Smash.lnk";
 
@@ -153,6 +157,10 @@ pub const CONTROL_STOP_WPARAM: usize = 2;
 /// Private control-window message posted by network worker threads when a
 /// worker result is queued for the UI thread.
 pub const WORKER_EVENT_MESSAGE: u32 = 0x8003;
+/// Private control-window message used by a second launch (for example,
+/// clicking the Hulk-Smash shortcut again) to ask the running helper to reopen
+/// its app window.
+pub const CONTROL_SHOW_MESSAGE: u32 = 0x8004;
 
 /// Bounded wait and retry values verified from the installer workflow.
 pub const STAGE_ATTEMPTS: u32 = 10;
@@ -205,7 +213,7 @@ pub const MENU_ID_ADD_TIME: u32 = 4;
 pub const MENU_ID_RESET_LOCAL_ACCOUNT: u32 = 5;
 pub const MENU_ID_DIAGNOSTICS: u32 = 6;
 pub const MENU_ID_QUIT: u32 = 7;
-pub const MENU_ID_SHOW_MAIN: u32 = 8;
+pub const MENU_ID_OPEN_APP: u32 = 8;
 
 /// Tray menu labels.
 pub const MENU_SHOW_HIDE_LABEL: &str = "Show / Hide (Ctrl+Alt+L)";
@@ -214,8 +222,8 @@ pub const MENU_CHECK_ACCOUNT_LABEL: &str = "Check account status";
 pub const MENU_ADD_TIME_LABEL: &str = "Add time";
 pub const MENU_RESET_LOCAL_ACCOUNT_LABEL: &str = "Reset local account...";
 pub const MENU_DIAGNOSTICS_LABEL: &str = "Diagnostics";
-pub const MENU_QUIT_LABEL: &str = "Quit (Ctrl+Alt+Q)";
-pub const MENU_SHOW_MAIN_LABEL: &str = "Open Hulk-Smash";
+pub const MENU_QUIT_LABEL: &str = "Quit";
+pub const MENU_OPEN_APP_LABEL: &str = "Open Hulk-Smash";
 
 /// Overlay window class, title, and bounded geometry.
 pub const OVERLAY_WINDOW_CLASS: &str = "HulkSmashOverlay";
@@ -320,12 +328,6 @@ pub const LOCKDOWN_BROWSER_START_MENU_RELATIVE_PATH: &str =
 /// features are implemented so no third-party service is reused.
 pub const SERVICE_BASE_URL: &str = "https://api.hulk-smash.invalid";
 pub const ASSISTANT_URL: &str = "https://assistant.hulk-smash.invalid/";
-
-/// Main window class and geometry.
-pub const MAIN_WINDOW_CLASS: &str = "HulkSmashMainWnd";
-pub const MAIN_WINDOW_TITLE: &str = "Hulk-Smash Helper";
-pub const MAIN_WINDOW_WIDTH: i32 = 480;
-pub const MAIN_WINDOW_HEIGHT: i32 = 320;
 
 /// Hulk-Smash API route surface (own service contract).
 pub const API_UPDATE_MANIFEST_PATH: &str = "/api/update/manifest";
@@ -453,7 +455,7 @@ pub const MSG_SHORTCUT_FAILED: &str =
 pub const MSG_REGISTRATION_FAILED: &str =
     "Could not register Hulk-Smash for this user. Close Hulk-Smash from the system tray and retry.";
 pub const MSG_LAUNCH_FAILED: &str = "Hulk-Smash was installed, but the helper could not be started. Start Hulk-Smash from the Desktop shortcut or run hulk-helper.exe from the install folder.";
-pub const MSG_INSTALL_SUCCESS: &str = "Hulk-Smash has been installed.";
+pub const MSG_INSTALL_SUCCESS: &str = "Installation complete";
 pub const MSG_UNINSTALL_SUCCESS: &str = "Hulk-Smash has been uninstalled.";
 pub const MSG_UNINSTALL_FAILED: &str = "Could not uninstall Hulk-Smash.";
 
@@ -1091,12 +1093,10 @@ pub(crate) trait SetupHost {
         description: &str,
     ) -> Result<(), String>;
     fn delete_shortcut(&mut self, shortcut: &Path) -> Result<(), String>;
-    fn write_run_entry(&mut self, helper: &Path) -> Result<(), String>;
     fn write_uninstall_entry(&mut self, helper: &Path) -> Result<(), String>;
     fn delete_run_entry(&mut self) -> Result<(), String>;
     fn delete_uninstall_entry(&mut self) -> Result<(), String>;
     fn run_elevated_msi(&mut self, msi_path: &Path, quiet: bool) -> Result<MsiOutcome, String>;
-    fn launch_helper(&mut self, helper: &Path, working_dir: &Path) -> Result<(), String>;
     fn schedule_self_delete(&mut self, exe: &Path) -> Result<(), String>;
 }
 
@@ -1213,14 +1213,6 @@ impl SetupHost for SystemHost {
         delete_file_if_present(shortcut)
     }
 
-    fn write_run_entry(&mut self, helper: &Path) -> Result<(), String> {
-        set_registry_string(
-            RUN_REGISTRY_SUBKEY,
-            RUN_VALUE_NAME,
-            &run_entry_value(helper),
-        )
-    }
-
     fn write_uninstall_entry(&mut self, helper: &Path) -> Result<(), String> {
         set_registry_string(
             UNINSTALL_REGISTRY_SUBKEY,
@@ -1249,10 +1241,6 @@ impl SetupHost for SystemHost {
 
     fn run_elevated_msi(&mut self, msi_path: &Path, quiet: bool) -> Result<MsiOutcome, String> {
         run_elevated_msi(msi_path, quiet)
-    }
-
-    fn launch_helper(&mut self, helper: &Path, working_dir: &Path) -> Result<(), String> {
-        launch_helper_process(helper, working_dir)
     }
 
     fn schedule_self_delete(&mut self, exe: &Path) -> Result<(), String> {
@@ -1703,29 +1691,6 @@ fn stop_running_helper_processes() {
 fn process_name_matches(raw: &[u16]) -> bool {
     let length = raw.iter().position(|&unit| unit == 0).unwrap_or(raw.len());
     String::from_utf16_lossy(&raw[..length]).eq_ignore_ascii_case(HELPER_EXE_NAME)
-}
-
-fn launch_helper_process(helper: &Path, working_dir: &Path) -> Result<(), String> {
-    let operation = wide_string(SHELL_VERB_OPEN);
-    let helper_wide = wide_string(&helper.to_string_lossy());
-    let working_dir_wide = wide_string(&working_dir.to_string_lossy());
-
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(operation.as_ptr()),
-            PCWSTR(helper_wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR(working_dir_wide.as_ptr()),
-            SW_SHOWNORMAL,
-        )
-    };
-    let code = result.0 as isize;
-    if code > 32 {
-        Ok(())
-    } else {
-        Err(format!("ShellExecuteW returned {code}"))
-    }
 }
 
 fn run_elevated_msi(msi_path: &Path, quiet: bool) -> Result<MsiOutcome, String> {
