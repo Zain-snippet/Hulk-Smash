@@ -1,11 +1,52 @@
 //! Native helper process for Hulk-Smash.
 //!
-//! Milestone 2 handles the shared `--uninstall` entry point. Lifecycle, tray,
-//! overlay, input, WebView2, account, update, network, and telemetry behavior
-//! belong to later milestones and remain explicit stubs for now.
+//! Milestone 3 implements the single-instance mutex, hidden control window and
+//! message loop, tray icon/menu/status, global hotkeys, overlay lifecycle,
+//! placement/z-order/display-affinity/capture self-checks, LockDown Browser
+//! discovery, and clean stop/uninstall handoff. WebView2/input belong to
+//! Milestone 4 and account/update/telemetry services to Milestone 5.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::mem::size_of;
 use std::process::ExitCode;
+use std::ptr;
+
+use windows::Win32::Foundation::{
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DT_CENTER, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GetMonitorInfoW, HBRUSH, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetClientRect,
+    GetCursorPos, GetMessageW, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadIconW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+    WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::PCWSTR;
 
 use crate::shared::{self, SystemHost};
 
@@ -16,18 +57,1261 @@ pub mod telemetry;
 pub mod update;
 pub mod webview;
 
+const OVERLAY_PAINT_RECT_MARGIN: i32 = 16;
+const DIAGNOSTICS_TIMER_ID: usize = 1;
+const OVERLAY_CHECK_TIMER_MS: u32 = 2_000;
+const TRAY_TIP_CAPACITY: usize = 128;
+const MAX_DIAGNOSTICS: usize = shared::DIAGNOSTIC_EVENT_LIMIT;
+const MAX_ZORDER_WINDOWS_SCANNED: usize = 8;
+
 /// Runs the helper.
 ///
 /// `--uninstall` runs the same uninstall routine as setup, including deferred
-/// deletion of the running helper executable. Without that switch the helper
-/// is still a no-op until Milestone 3.
+/// deletion of the running helper executable.
+fn uninstall_exit_code(args: &[OsString], host: &mut dyn shared::SetupHost) -> Option<ExitCode> {
+    if shared::uninstall_requested(args) {
+        let quiet = shared::quiet_requested(args);
+        Some(shared::exit_code(shared::run_uninstall(quiet, host)))
+    } else {
+        None
+    }
+}
+
 pub fn run() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if shared::uninstall_requested(&args) {
-        let quiet = shared::quiet_requested(&args);
-        let mut host = SystemHost;
-        return shared::exit_code(shared::run_uninstall(quiet, &mut host));
+    let mut host = SystemHost;
+    if let Some(code) = uninstall_exit_code(&args, &mut host) {
+        return code;
     }
 
-    ExitCode::SUCCESS
+    match run_helper() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            show_notice(&message, true);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct SingleInstance {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+fn acquire_named_mutex(name: &str) -> Result<Option<SingleInstance>, String> {
+    let wide = wide_string(name);
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
+        .map_err(|error| format!("CreateMutexW({name}) failed: {error}"))?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return Ok(None);
+    }
+    Ok(Some(SingleInstance { handle }))
+}
+
+fn acquire_single_instance() -> Result<Option<SingleInstance>, String> {
+    acquire_named_mutex(shared::SINGLE_INSTANCE_MUTEX_NAME)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyAction {
+    ToggleOverlay,
+    NeutralCtrlShiftB,
+    Quit,
+    Unknown,
+}
+
+fn hotkey_action(id: i32) -> HotkeyAction {
+    match id {
+        shared::HOTKEY_ID_SHOW_HIDE => HotkeyAction::ToggleOverlay,
+        shared::HOTKEY_ID_CTRL_SHIFT_B => HotkeyAction::NeutralCtrlShiftB,
+        shared::HOTKEY_ID_QUIT => HotkeyAction::Quit,
+        _ => HotkeyAction::Unknown,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    ToggleOverlay,
+    SignIn,
+    CheckAccount,
+    AddTime,
+    ResetLocalAccount,
+    Diagnostics,
+    Quit,
+    Unknown,
+}
+
+fn menu_action(command_id: u32) -> MenuAction {
+    match command_id {
+        shared::MENU_ID_SHOW_HIDE => MenuAction::ToggleOverlay,
+        shared::MENU_ID_SIGN_IN => MenuAction::SignIn,
+        shared::MENU_ID_CHECK_ACCOUNT => MenuAction::CheckAccount,
+        shared::MENU_ID_ADD_TIME => MenuAction::AddTime,
+        shared::MENU_ID_RESET_LOCAL_ACCOUNT => MenuAction::ResetLocalAccount,
+        shared::MENU_ID_DIAGNOSTICS => MenuAction::Diagnostics,
+        shared::MENU_ID_QUIT => MenuAction::Quit,
+        _ => MenuAction::Unknown,
+    }
+}
+
+fn control_message_is_stop(message: u32, registered_message: u32, wparam: usize) -> bool {
+    let is_stop_message = message == shared::CONTROL_STOP_MESSAGE
+        || (registered_message != 0 && message == registered_message);
+    is_stop_message && wparam == shared::CONTROL_STOP_WPARAM
+}
+
+struct UiState {
+    control: HWND,
+    overlay: HWND,
+    tray_icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    tray_added: bool,
+    overlay_visible: bool,
+    timer_active: bool,
+    registered_control_message: u32,
+    hotkeys: Vec<i32>,
+    status: String,
+    diagnostics: VecDeque<String>,
+}
+
+thread_local! {
+    static UI_STATE: RefCell<Option<UiState>> = const { RefCell::new(None) };
+}
+
+fn with_state<R>(operation: impl FnOnce(&mut UiState) -> R) -> Option<R> {
+    UI_STATE.with(|cell| cell.borrow_mut().as_mut().map(operation))
+}
+
+pub(crate) fn record_diagnostic(event: &str) {
+    with_state(|state| {
+        if state.diagnostics.len() >= MAX_DIAGNOSTICS {
+            state.diagnostics.pop_front();
+        }
+        state.diagnostics.push_back(event.to_owned());
+    });
+}
+
+pub(crate) fn set_status(status: &str) {
+    let control = with_state(|state| {
+        state.status = status.to_owned();
+        (
+            state.control,
+            state.tray_icon,
+            state.tray_added,
+            state.overlay,
+            state.overlay_visible,
+        )
+    });
+    if let Some((control, icon, tray_added, overlay, overlay_visible)) = control {
+        if tray_added {
+            let mut data = tray_icon_data(control, icon, status);
+            data.uFlags = NIF_TIP;
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &data).as_bool();
+            }
+        }
+        if overlay_visible {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(overlay), None, true);
+            }
+        }
+    }
+}
+
+fn wide_string(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_fixed<const N: usize>(text: &str) -> [u16; N] {
+    let mut buffer = [0_u16; N];
+    for (slot, unit) in buffer
+        .iter_mut()
+        .take(N.saturating_sub(1))
+        .zip(text.encode_utf16())
+    {
+        *slot = unit;
+    }
+    buffer
+}
+
+fn show_notice(message: &str, error: bool) {
+    let message_wide = wide_string(message);
+    let caption_wide = wide_string(shared::PRODUCT_NAME);
+    let icon = if error {
+        windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR
+    } else {
+        windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION
+    };
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message_wide.as_ptr()),
+            PCWSTR(caption_wide.as_ptr()),
+            windows::Win32::UI::WindowsAndMessaging::MB_OK | icon,
+        );
+    }
+}
+
+fn run_helper() -> Result<(), String> {
+    let Some(_instance) = acquire_single_instance()? else {
+        // Another helper already owns the mutex; exit quietly.
+        return Ok(());
+    };
+
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
+        .map_err(|error| format!("GetModuleHandleW failed: {error}"))?
+        .into();
+    let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }
+        .map_err(|error| format!("LoadIconW failed: {error}"))?;
+    let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }
+        .map_err(|error| format!("LoadCursorW failed: {error}"))?;
+
+    register_window_classes(hinstance, icon, cursor)?;
+
+    let control_class = wide_string(shared::CONTROL_WINDOW_CLASS);
+    let control_title = wide_string(shared::PRODUCT_NAME);
+    let control = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(control_class.as_ptr()),
+            PCWSTR(control_title.as_ptr()),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    }
+    .map_err(|error| format!("creating control window failed: {error}"))?;
+
+    let overlay_class = wide_string(shared::OVERLAY_WINDOW_CLASS);
+    let overlay_title = wide_string(shared::OVERLAY_WINDOW_TITLE);
+    let overlay = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            PCWSTR(overlay_class.as_ptr()),
+            PCWSTR(overlay_title.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            shared::OVERLAY_WIDTH,
+            shared::OVERLAY_HEIGHT,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    }
+    .map_err(|error| format!("creating overlay window failed: {error}"))?;
+
+    let registered_control_message = unsafe {
+        RegisterWindowMessageW(PCWSTR(wide_string(shared::CONTROL_MESSAGE_NAME).as_ptr()))
+    };
+    let tray_added = add_tray_icon(control, icon, shared::STATUS_READY);
+
+    UI_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(UiState {
+            control,
+            overlay,
+            tray_icon: icon,
+            tray_added,
+            overlay_visible: false,
+            timer_active: false,
+            registered_control_message,
+            hotkeys: Vec::new(),
+            status: shared::STATUS_READY.to_owned(),
+            diagnostics: VecDeque::new(),
+        });
+    });
+
+    record_diagnostic(shared::DIAG_EVENT_MUTEX_ACQUIRED);
+    record_diagnostic(shared::DIAG_EVENT_APP_LAUNCH);
+
+    match shared::discover_lockdown_browser() {
+        Some(_) => record_diagnostic(shared::DIAG_EVENT_LDB_DISCOVERED),
+        None => record_diagnostic(shared::DIAG_EVENT_LDB_MISSING),
+    }
+
+    register_hotkeys(control);
+    apply_capture_affinity(overlay);
+
+    let timer_id = unsafe {
+        SetTimer(
+            Some(control),
+            DIAGNOSTICS_TIMER_ID,
+            OVERLAY_CHECK_TIMER_MS,
+            None,
+        )
+    };
+    if timer_id != 0 {
+        with_state(|state| state.timer_active = true);
+    }
+
+    message_loop();
+
+    cleanup_after_loop();
+    Ok(())
+}
+
+fn register_window_classes(
+    hinstance: HINSTANCE,
+    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    cursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
+) -> Result<(), String> {
+    let classes: [(
+        &str,
+        unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    ); 2] = [
+        (shared::CONTROL_WINDOW_CLASS, control_window_proc),
+        (shared::OVERLAY_WINDOW_CLASS, overlay_window_proc),
+    ];
+    for (class, wndproc) in classes {
+        let class_wide = wide_string(class);
+        let wndclass = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: icon,
+            hCursor: cursor,
+            hbrBackground: HBRUSH(ptr::null_mut()),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR(class_wide.as_ptr()),
+            hIconSm: icon,
+        };
+        let atom = unsafe { RegisterClassExW(&wndclass) };
+        if atom == 0 {
+            let error = unsafe { GetLastError() };
+            // ERROR_CLASS_ALREADY_EXISTS
+            if error.0 != 1410 {
+                return Err(format!(
+                    "RegisterClassExW({class}) failed with Windows error {}",
+                    error.0
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tray_icon_data(
+    control: HWND,
+    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    tip: &str,
+) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: control,
+        uID: shared::TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: shared::TRAY_CALLBACK_MESSAGE,
+        hIcon: icon,
+        szTip: wide_fixed::<TRAY_TIP_CAPACITY>(tip),
+        ..Default::default()
+    }
+}
+
+fn add_tray_icon(
+    control: HWND,
+    icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    tip: &str,
+) -> bool {
+    let data = tray_icon_data(control, icon, tip);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &data).as_bool() }
+}
+
+fn remove_tray_icon(control: HWND) {
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: control,
+        uID: shared::TRAY_ICON_ID,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+    }
+}
+
+fn register_hotkeys(control: HWND) {
+    let registrations = [
+        (
+            shared::HOTKEY_ID_SHOW_HIDE,
+            shared::HOTKEY_SHOW_HIDE_MODIFIERS,
+            shared::HOTKEY_SHOW_HIDE_VK,
+        ),
+        (
+            shared::HOTKEY_ID_CTRL_SHIFT_B,
+            shared::HOTKEY_CTRL_SHIFT_B_MODIFIERS,
+            shared::HOTKEY_CTRL_SHIFT_B_VK,
+        ),
+        (
+            shared::HOTKEY_ID_QUIT,
+            shared::HOTKEY_QUIT_MODIFIERS,
+            shared::HOTKEY_QUIT_VK,
+        ),
+    ];
+    for (id, modifiers, vk) in registrations {
+        let result = unsafe { RegisterHotKey(Some(control), id, HOT_KEY_MODIFIERS(modifiers), vk) };
+        match result {
+            Ok(()) => {
+                with_state(|state| state.hotkeys.push(id));
+            }
+            Err(_) => record_diagnostic(shared::DIAG_EVENT_HOTKEY_FAILED),
+        }
+    }
+}
+
+fn unregister_hotkeys(control: HWND) {
+    let ids = with_state(|state| std::mem::take(&mut state.hotkeys)).unwrap_or_default();
+    for id in ids {
+        unsafe {
+            let _ = UnregisterHotKey(Some(control), id);
+        }
+    }
+}
+
+fn message_loop() {
+    let mut message = MSG::default();
+    loop {
+        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if result.0 == 0 {
+            break;
+        }
+        if result.0 == -1 {
+            record_diagnostic("message_loop_failed");
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+fn cleanup_after_loop() {
+    record_diagnostic(shared::DIAG_EVENT_APP_QUIT);
+    let remaining = UI_STATE.with(|cell| cell.borrow_mut().take());
+    if let Some(state) = remaining {
+        unregister_hotkeys(state.control);
+        if state.timer_active {
+            unsafe {
+                let _ = KillTimer(Some(state.control), DIAGNOSTICS_TIMER_ID);
+            }
+        }
+        if state.tray_added {
+            remove_tray_icon(state.control);
+        }
+        input::uninstall_hook();
+        if !state.overlay.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(state.overlay);
+            }
+        }
+    }
+}
+
+fn request_quit(control: HWND) {
+    unsafe {
+        let _ = PostMessageW(Some(control), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn toggle_overlay() {
+    let currently_visible = with_state(|state| state.overlay_visible).unwrap_or(false);
+    set_overlay_visible(!currently_visible);
+}
+
+fn set_overlay_visible(visible: bool) {
+    let Some((overlay, control)) = with_state(|state| (state.overlay, state.control)) else {
+        return;
+    };
+    if visible {
+        place_overlay(overlay);
+        apply_capture_affinity(overlay);
+        unsafe {
+            let _ = ShowWindow(overlay, SW_SHOW);
+            let _ = SetWindowPos(
+                overlay,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(overlay);
+        }
+        with_state(|state| state.overlay_visible = true);
+        record_diagnostic(shared::DIAG_EVENT_OVERLAY_SHOW);
+        check_overlay_placement(overlay);
+        check_zorder(overlay);
+        check_capture_affinity(overlay);
+        input::set_overlay_active(true, control);
+    } else {
+        unsafe {
+            let _ = ShowWindow(overlay, SW_HIDE);
+        }
+        with_state(|state| state.overlay_visible = false);
+        record_diagnostic(shared::DIAG_EVENT_OVERLAY_HIDE);
+        input::set_overlay_active(false, control);
+    }
+}
+
+fn hide_overlay() {
+    if with_state(|state| state.overlay_visible).unwrap_or(false) {
+        set_overlay_visible(false);
+    }
+}
+
+fn compute_overlay_bounds(work: RECT) -> RECT {
+    let work_width = (work.right - work.left).max(1);
+    let work_height = (work.bottom - work.top).max(1);
+    let width = shared::OVERLAY_WIDTH.min((work_width - shared::OVERLAY_MARGIN * 2).max(160));
+    let height = shared::OVERLAY_HEIGHT.min((work_height - shared::OVERLAY_MARGIN * 2).max(160));
+    let mut left = work.right - shared::OVERLAY_MARGIN - width;
+    let min_left = work.left + shared::OVERLAY_MARGIN;
+    if left < min_left {
+        left = min_left;
+    }
+    let top = work.top + shared::OVERLAY_MARGIN;
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+fn place_overlay(overlay: HWND) {
+    let monitor = unsafe { MonitorFromWindow(overlay, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor_ok = unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() };
+    if !monitor_ok {
+        record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
+        return;
+    }
+    let bounds = compute_overlay_bounds(info.rcWork);
+    let result = unsafe {
+        SetWindowPos(
+            overlay,
+            Some(HWND_TOPMOST),
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+            SWP_NOACTIVATE,
+        )
+    };
+    if result.is_err() {
+        record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
+    }
+}
+
+fn rect_inside(inner: RECT, outer: RECT) -> bool {
+    inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
+fn check_overlay_placement(overlay: HWND) {
+    let monitor = unsafe { MonitorFromWindow(overlay, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut rect = RECT::default();
+    let ok = unsafe {
+        GetMonitorInfoW(monitor, &mut info).as_bool()
+            && GetWindowRect(overlay, &mut rect).is_ok()
+            && rect_inside(rect, info.rcWork)
+    };
+    record_diagnostic(if ok {
+        shared::DIAG_EVENT_PLACEMENT_OK
+    } else {
+        shared::DIAG_EVENT_PLACEMENT_FAILED
+    });
+}
+
+fn rects_intersect(a: RECT, b: RECT) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+fn check_zorder(overlay: HWND) {
+    let mut ok = unsafe { (GetWindowLongPtrW(overlay, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0 };
+    if ok {
+        let mut overlay_rect = RECT::default();
+        if unsafe { GetWindowRect(overlay, &mut overlay_rect) }.is_err() {
+            ok = false;
+        } else {
+            let mut previous = unsafe { GetWindow(overlay, GW_HWNDPREV).ok() };
+            for _ in 0..MAX_ZORDER_WINDOWS_SCANNED {
+                let Some(window) = previous else {
+                    break;
+                };
+                let visible = unsafe { IsWindowVisible(window).as_bool() };
+                if visible {
+                    let mut other = RECT::default();
+                    if unsafe { GetWindowRect(window, &mut other) }.is_ok()
+                        && rects_intersect(overlay_rect, other)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                previous = unsafe { GetWindow(window, GW_HWNDPREV).ok() };
+            }
+        }
+    }
+    record_diagnostic(if ok {
+        shared::DIAG_EVENT_ZORDER_OK
+    } else {
+        shared::DIAG_EVENT_ZORDER_LOST
+    });
+}
+
+fn apply_capture_affinity(overlay: HWND) -> u32 {
+    for affinity in [WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE] {
+        if unsafe { SetWindowDisplayAffinity(overlay, affinity) }.is_ok() {
+            let mut applied = WDA_NONE.0;
+            if unsafe { GetWindowDisplayAffinity(overlay, &mut applied) }.is_ok()
+                && applied == affinity.0
+            {
+                return applied;
+            }
+            return applied;
+        }
+    }
+    WDA_NONE.0
+}
+
+fn check_capture_affinity(overlay: HWND) {
+    record_diagnostic(shared::DIAG_EVENT_CAPTURE_CHECK);
+    let mut affinity = WDA_NONE.0;
+    let ok = unsafe { GetWindowDisplayAffinity(overlay, &mut affinity) }.is_ok();
+    let excluded = ok && affinity != WDA_NONE.0;
+    record_diagnostic(if excluded {
+        shared::DIAG_EVENT_CAPTURE_EXCLUDED
+    } else {
+        shared::DIAG_EVENT_CAPTURE_VISIBLE
+    });
+}
+
+fn paint_overlay(hwnd: HWND) {
+    let status = with_state(|state| state.status.clone()).unwrap_or_default();
+    unsafe {
+        let mut paint = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut paint);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let background = CreateSolidBrush(COLORREF(0x0018_1A1C));
+        FillRect(hdc, &client, background);
+        let _ = DeleteObject(HGDIOBJ(background.0));
+
+        let mut text_rect = RECT {
+            left: client.left + OVERLAY_PAINT_RECT_MARGIN,
+            top: client.top + OVERLAY_PAINT_RECT_MARGIN,
+            right: client.right - OVERLAY_PAINT_RECT_MARGIN,
+            bottom: client.bottom - OVERLAY_PAINT_RECT_MARGIN,
+        };
+        let mut text = wide_string(&status);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COLORREF(0x00F0_F0F0));
+        DrawTextW(hdc, &mut text, &mut text_rect, DT_CENTER | DT_WORDBREAK);
+        let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+fn show_tray_menu(control: HWND) {
+    let menu = match unsafe { CreatePopupMenu() } {
+        Ok(menu) => menu,
+        Err(_) => return,
+    };
+    let items: [(u32, &str, u32); 7] = [
+        (shared::MENU_ID_SHOW_HIDE, shared::MENU_SHOW_HIDE_LABEL, 0),
+        (
+            shared::MENU_ID_SIGN_IN,
+            shared::MENU_SIGN_IN_LABEL,
+            MF_DISABLED.0 | MF_GRAYED.0,
+        ),
+        (
+            shared::MENU_ID_CHECK_ACCOUNT,
+            shared::MENU_CHECK_ACCOUNT_LABEL,
+            MF_DISABLED.0 | MF_GRAYED.0,
+        ),
+        (
+            shared::MENU_ID_ADD_TIME,
+            shared::MENU_ADD_TIME_LABEL,
+            MF_DISABLED.0 | MF_GRAYED.0,
+        ),
+        (
+            shared::MENU_ID_RESET_LOCAL_ACCOUNT,
+            shared::MENU_RESET_LOCAL_ACCOUNT_LABEL,
+            MF_DISABLED.0 | MF_GRAYED.0,
+        ),
+        (
+            shared::MENU_ID_DIAGNOSTICS,
+            shared::MENU_DIAGNOSTICS_LABEL,
+            0,
+        ),
+        (shared::MENU_ID_QUIT, shared::MENU_QUIT_LABEL, 0),
+    ];
+    for (id, label, flags) in items {
+        let label_wide = wide_string(label);
+        let _ = unsafe {
+            AppendMenuW(
+                menu,
+                MF_STRING | windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(flags),
+                id as usize,
+                PCWSTR(label_wide.as_ptr()),
+            )
+        };
+        if id == shared::MENU_ID_RESET_LOCAL_ACCOUNT {
+            let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+        }
+    }
+
+    let mut point = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut point) };
+    unsafe {
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            point.x,
+            point.y,
+            Some(0),
+            control,
+            None,
+        );
+        let _ = PostMessageW(Some(control), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+    }
+}
+
+fn show_diagnostics() {
+    let text = with_state(|state| {
+        if state.diagnostics.is_empty() {
+            "No diagnostic events recorded.".to_owned()
+        } else {
+            state
+                .diagnostics
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        }
+    })
+    .unwrap_or_else(|| "No diagnostic events recorded.".to_owned());
+    show_notice(&text, false);
+}
+
+fn handle_menu_action(control: HWND, command_id: u32) {
+    match menu_action(command_id) {
+        MenuAction::ToggleOverlay => toggle_overlay(),
+        MenuAction::SignIn
+        | MenuAction::CheckAccount
+        | MenuAction::AddTime
+        | MenuAction::ResetLocalAccount => {
+            // Milestone 5 replaces these disabled account-flow placeholders.
+            set_status(shared::STATUS_ACCOUNT_CHECK_UNAVAILABLE);
+        }
+        MenuAction::Diagnostics => show_diagnostics(),
+        MenuAction::Quit => request_quit(control),
+        MenuAction::Unknown => {}
+    }
+}
+
+unsafe extern "system" fn control_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let registered_message = with_state(|state| state.registered_control_message).unwrap_or(0);
+
+    if control_message_is_stop(message, registered_message, wparam.0) {
+        record_diagnostic(shared::DIAG_EVENT_CONTROL_STOP);
+        request_quit(hwnd);
+        return LRESULT(0);
+    }
+
+    match message {
+        WM_HOTKEY => {
+            match hotkey_action(wparam.0 as i32) {
+                HotkeyAction::ToggleOverlay => toggle_overlay(),
+                HotkeyAction::NeutralCtrlShiftB => {
+                    // Intentionally neutral: the target's Ctrl+Shift+B action
+                    // was not statically established (`plan.md` section 1.5).
+                    record_diagnostic(shared::DIAG_EVENT_CTRL_SHIFT_B);
+                }
+                HotkeyAction::Quit => request_quit(hwnd),
+                HotkeyAction::Unknown => {}
+            }
+            LRESULT(0)
+        }
+        shared::TRAY_CALLBACK_MESSAGE => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            match event {
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => toggle_overlay(),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let command_id = (wparam.0 & 0xFFFF) as u32;
+            handle_menu_action(hwnd, command_id);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == DIAGNOSTICS_TIMER_ID {
+                if let Some(overlay) =
+                    with_state(|state| state.overlay_visible.then_some(state.overlay)).flatten()
+                {
+                    check_zorder(overlay);
+                    check_capture_affinity(overlay);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            if let Some((overlay, visible)) =
+                with_state(|state| (state.overlay, state.overlay_visible))
+            {
+                place_overlay(overlay);
+                if visible {
+                    check_overlay_placement(overlay);
+                    check_zorder(overlay);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                request_quit(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if let Some((overlay, tray_added, timer_active)) = with_state(|state| {
+                state.overlay_visible = false;
+                (state.overlay, state.tray_added, state.timer_active)
+            }) {
+                unregister_hotkeys(hwnd);
+                if timer_active {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), DIAGNOSTICS_TIMER_ID);
+                    }
+                }
+                if tray_added {
+                    remove_tray_icon(hwnd);
+                }
+                input::uninstall_hook();
+                if !overlay.0.is_null() {
+                    unsafe {
+                        let _ = DestroyWindow(overlay);
+                    }
+                }
+            }
+            record_diagnostic(shared::DIAG_EVENT_APP_QUIT);
+            UI_STATE.with(|cell| {
+                cell.borrow_mut().take();
+            });
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn overlay_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_PAINT => {
+            paint_overlay(hwnd);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_KEYDOWN => {
+            if wparam.0 as u32 == shared::KEY_ESCAPE_VK {
+                hide_overlay();
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 != 0 {
+                check_zorder(hwnd);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            hide_overlay();
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            place_overlay(hwnd);
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_actions_map_expected_ids_and_unknown_is_ignored() {
+        assert_eq!(
+            hotkey_action(shared::HOTKEY_ID_SHOW_HIDE),
+            HotkeyAction::ToggleOverlay
+        );
+        assert_eq!(
+            hotkey_action(shared::HOTKEY_ID_CTRL_SHIFT_B),
+            HotkeyAction::NeutralCtrlShiftB
+        );
+        assert_eq!(hotkey_action(shared::HOTKEY_ID_QUIT), HotkeyAction::Quit);
+        assert_eq!(hotkey_action(99), HotkeyAction::Unknown);
+    }
+
+    #[test]
+    fn menu_actions_map_expected_ids_and_unknown_is_ignored() {
+        assert_eq!(
+            menu_action(shared::MENU_ID_SHOW_HIDE),
+            MenuAction::ToggleOverlay
+        );
+        assert_eq!(menu_action(shared::MENU_ID_SIGN_IN), MenuAction::SignIn);
+        assert_eq!(
+            menu_action(shared::MENU_ID_CHECK_ACCOUNT),
+            MenuAction::CheckAccount
+        );
+        assert_eq!(menu_action(shared::MENU_ID_ADD_TIME), MenuAction::AddTime);
+        assert_eq!(
+            menu_action(shared::MENU_ID_RESET_LOCAL_ACCOUNT),
+            MenuAction::ResetLocalAccount
+        );
+        assert_eq!(
+            menu_action(shared::MENU_ID_DIAGNOSTICS),
+            MenuAction::Diagnostics
+        );
+        assert_eq!(menu_action(shared::MENU_ID_QUIT), MenuAction::Quit);
+        assert_eq!(menu_action(99), MenuAction::Unknown);
+    }
+
+    #[test]
+    fn control_stop_requires_stop_message_and_stop_wparam() {
+        assert!(control_message_is_stop(
+            shared::CONTROL_STOP_MESSAGE,
+            0,
+            shared::CONTROL_STOP_WPARAM
+        ));
+        assert!(!control_message_is_stop(
+            shared::CONTROL_STOP_MESSAGE,
+            0,
+            shared::CONTROL_STOP_WPARAM + 1
+        ));
+        assert!(!control_message_is_stop(
+            shared::TRAY_CALLBACK_MESSAGE,
+            0,
+            2
+        ));
+        assert!(control_message_is_stop(0xC123, 0xC123, 2));
+        assert!(!control_message_is_stop(0xC123, 0xC123, 1));
+    }
+
+    #[test]
+    fn overlay_bounds_fit_inside_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let bounds = compute_overlay_bounds(work);
+        assert!(rect_inside(bounds, work));
+        assert_eq!(bounds.right, 1920 - shared::OVERLAY_MARGIN);
+        assert_eq!(bounds.top, shared::OVERLAY_MARGIN);
+
+        let negative_work = RECT {
+            left: -1280,
+            top: -100,
+            right: 0,
+            bottom: 924,
+        };
+        let bounds = compute_overlay_bounds(negative_work);
+        assert!(rect_inside(bounds, negative_work));
+
+        let tiny_work = RECT {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 240,
+        };
+        let bounds = compute_overlay_bounds(tiny_work);
+        assert!(rect_inside(bounds, tiny_work));
+    }
+
+    #[test]
+    fn rect_intersection_detects_overlap_and_touching_edges() {
+        let base = RECT {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        assert!(rects_intersect(
+            base,
+            RECT {
+                left: 50,
+                top: 50,
+                right: 150,
+                bottom: 150
+            }
+        ));
+        assert!(!rects_intersect(
+            base,
+            RECT {
+                left: 100,
+                top: 0,
+                right: 200,
+                bottom: 100
+            }
+        ));
+    }
+
+    #[test]
+    fn single_instance_mutex_allows_only_one_owner() {
+        let name = format!(
+            r"Local\HulkSmash.test.single.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        );
+        let first = acquire_named_mutex(&name).expect("acquire first mutex");
+        assert!(first.is_some());
+        let second = acquire_named_mutex(&name).expect("acquire second mutex");
+        assert!(second.is_none());
+        drop(first);
+        let third = acquire_named_mutex(&name).expect("acquire mutex after release");
+        assert!(third.is_some());
+    }
+
+    struct UninstallFakeHost {
+        root: std::path::PathBuf,
+        notices: Vec<(shared::NoticeKind, String)>,
+        stopped: bool,
+        deferred: Vec<std::path::PathBuf>,
+    }
+
+    impl UninstallFakeHost {
+        fn new(quiet: bool) -> Self {
+            let id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            let root = std::env::temp_dir().join(format!(
+                "hulk-smash-helper-uninstall-{}-{}-{}",
+                std::process::id(),
+                u64::from(quiet),
+                id
+            ));
+            let local = root.join("local");
+            let app = shared::app_dir(&local);
+            let data = shared::data_dir(&local);
+            let ldb_present = root.join("lockdown-present");
+            std::fs::create_dir_all(&app).expect("create fake app dir");
+            std::fs::create_dir_all(&data).expect("create fake data dir");
+            std::fs::create_dir_all(&ldb_present).expect("create fake LDB marker dir");
+            std::fs::write(shared::helper_path(&local), b"helper").expect("seed helper file");
+            std::fs::write(data.join("device.key"), b"key").expect("seed data file");
+            for path in [
+                Self::desktop_path(&root),
+                Self::start_menu_path(&root),
+                Self::legacy_path(&root),
+            ] {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).expect("create shortcut parent");
+                }
+                std::fs::write(path, b"shortcut").expect("seed shortcut");
+            }
+            Self {
+                root,
+                notices: Vec::new(),
+                stopped: false,
+                deferred: Vec::new(),
+            }
+        }
+
+        fn desktop_path(root: &std::path::Path) -> std::path::PathBuf {
+            root.join("desktop").join(shared::SHORTCUT_FILE_NAME)
+        }
+        fn start_menu_path(root: &std::path::Path) -> std::path::PathBuf {
+            root.join("programs").join(shared::SHORTCUT_FILE_NAME)
+        }
+        fn legacy_path(root: &std::path::Path) -> std::path::PathBuf {
+            root.join("legacy").join(shared::SHORTCUT_FILE_NAME)
+        }
+    }
+
+    impl Drop for UninstallFakeHost {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl shared::SetupHost for UninstallFakeHost {
+        fn notify(&mut self, kind: shared::NoticeKind, message: &str) {
+            self.notices.push((kind, message.to_owned()));
+        }
+        fn local_app_data(&mut self) -> Result<std::path::PathBuf, String> {
+            Ok(self.root.join("local"))
+        }
+        fn desktop_shortcut_path(&mut self) -> Result<std::path::PathBuf, String> {
+            Ok(Self::desktop_path(&self.root))
+        }
+        fn start_menu_shortcut_path(&mut self) -> Result<std::path::PathBuf, String> {
+            Ok(Self::start_menu_path(&self.root))
+        }
+        fn legacy_all_users_shortcut_path(&self) -> std::path::PathBuf {
+            Self::legacy_path(&self.root)
+        }
+        fn lockdown_browser_paths(&self) -> Vec<std::path::PathBuf> {
+            Vec::new()
+        }
+        fn temp_dir(&self) -> std::path::PathBuf {
+            self.root.join("temp")
+        }
+        fn sleep(&mut self, _duration: std::time::Duration) {}
+        fn current_exe(&self) -> Result<std::path::PathBuf, String> {
+            Ok(shared::helper_path(&self.root.join("local")))
+        }
+        fn resource_exists(&self, _resource_id: u32) -> bool {
+            false
+        }
+        fn write_resource(
+            &mut self,
+            _resource_id: u32,
+            _destination: &std::path::Path,
+        ) -> Result<(), String> {
+            Err("not used in uninstall".to_owned())
+        }
+        fn stop_running_helper(&mut self) {
+            self.stopped = true;
+        }
+        fn create_shortcut(
+            &mut self,
+            _shortcut: &std::path::Path,
+            _target: &std::path::Path,
+            _working_dir: &std::path::Path,
+            _description: &str,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_shortcut(&mut self, shortcut: &std::path::Path) -> Result<(), String> {
+            match std::fs::remove_file(shortcut) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        fn write_run_entry(&mut self, _helper: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn write_uninstall_entry(&mut self, _helper: &std::path::Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_run_entry(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete_uninstall_entry(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn run_elevated_msi(
+            &mut self,
+            _msi_path: &std::path::Path,
+        ) -> Result<shared::MsiOutcome, String> {
+            Ok(shared::MsiOutcome::Succeeded)
+        }
+        fn launch_helper(
+            &mut self,
+            _helper: &std::path::Path,
+            _working_dir: &std::path::Path,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn schedule_self_delete(&mut self, exe: &std::path::Path) -> Result<(), String> {
+            self.deferred.push(exe.to_path_buf());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn uninstall_switch_hands_off_to_shared_uninstall_and_schedules_self_delete() {
+        let mut host = UninstallFakeHost::new(false);
+        let args = vec![OsString::from("--uninstall")];
+        let code = uninstall_exit_code(&args, &mut host).expect("uninstall is dispatched");
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+
+        let local = host.root.join("local");
+        let helper = shared::helper_path(&local);
+        assert!(host.stopped);
+        assert!(
+            helper.exists(),
+            "running helper executable waits for deferred deletion"
+        );
+        assert!(!shared::data_dir(&local).exists());
+        assert!(!UninstallFakeHost::desktop_path(&host.root).exists());
+        assert!(!UninstallFakeHost::start_menu_path(&host.root).exists());
+        assert!(!UninstallFakeHost::legacy_path(&host.root).exists());
+        assert_eq!(host.deferred, vec![helper]);
+        assert_eq!(
+            host.notices,
+            vec![(
+                shared::NoticeKind::Information,
+                shared::MSG_UNINSTALL_SUCCESS.to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn helper_dispatches_uninstall_only_for_uninstall_switch() {
+        let mut host = UninstallFakeHost::new(true);
+        assert!(uninstall_exit_code(&[OsString::from("/quiet")], &mut host).is_none());
+
+        let args = vec![OsString::from("--uninstall"), OsString::from("/quiet")];
+        let code = uninstall_exit_code(&args, &mut host).expect("quiet uninstall is dispatched");
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::SUCCESS));
+        assert!(host.notices.is_empty());
+        assert_eq!(host.deferred.len(), 1);
+    }
 }

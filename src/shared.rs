@@ -17,12 +17,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+    CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
     ERROR_SUCCESS_REBOOT_INITIATED, ERROR_SUCCESS_REBOOT_REQUIRED, HANDLE, HWND, LPARAM, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -31,8 +34,9 @@ use windows::Win32::System::LibraryLoader::{
     FindResourceW, LoadResource, LockResource, SizeofResource,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+    REG_SZ, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+    RegDeleteValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_SYNCHRONIZE,
@@ -47,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetWindowThreadProcessId, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
     PostMessageW, SW_SHOWNORMAL,
 };
-use windows::core::{GUID, Interface, PCWSTR};
+use windows::core::{GUID, Interface, PCWSTR, PWSTR};
 
 /// Product and display name owned by Hulk-Smash.
 pub const PRODUCT_NAME: &str = "Hulk-Smash";
@@ -155,12 +159,109 @@ const VK_B: u32 = b'B' as u32;
 const VK_L: u32 = b'L' as u32;
 const VK_Q: u32 = b'Q' as u32;
 
+/// Hotkey registration identifiers owned by the helper control window.
+pub const HOTKEY_ID_SHOW_HIDE: i32 = 1;
+pub const HOTKEY_ID_CTRL_SHIFT_B: i32 = 2;
+pub const HOTKEY_ID_QUIT: i32 = 3;
+
+/// Tray icon identity and control-window callback message. The callback is a
+/// Hulk-Smash private message (never a `RegisterWindowMessageW` name).
+pub const TRAY_ICON_ID: u32 = 1;
+pub const TRAY_CALLBACK_MESSAGE: u32 = 0x8002;
+
+/// Tray menu item identifiers.
+pub const MENU_ID_SHOW_HIDE: u32 = 1;
+pub const MENU_ID_SIGN_IN: u32 = 2;
+pub const MENU_ID_CHECK_ACCOUNT: u32 = 3;
+pub const MENU_ID_ADD_TIME: u32 = 4;
+pub const MENU_ID_RESET_LOCAL_ACCOUNT: u32 = 5;
+pub const MENU_ID_DIAGNOSTICS: u32 = 6;
+pub const MENU_ID_QUIT: u32 = 7;
+
+/// Tray menu labels. Account actions are present from Milestone 3 but remain
+/// disabled until the Milestone 5 account flow is available.
+pub const MENU_SHOW_HIDE_LABEL: &str = "Show / Hide (Ctrl+Alt+L)";
+pub const MENU_SIGN_IN_LABEL: &str = "Sign in";
+pub const MENU_CHECK_ACCOUNT_LABEL: &str = "Check account status";
+pub const MENU_ADD_TIME_LABEL: &str = "Add time";
+pub const MENU_RESET_LOCAL_ACCOUNT_LABEL: &str = "Reset local account...";
+pub const MENU_DIAGNOSTICS_LABEL: &str = "Diagnostics";
+pub const MENU_QUIT_LABEL: &str = "Quit (Ctrl+Alt+Q)";
+
+/// Overlay window class, title, and bounded geometry.
+pub const OVERLAY_WINDOW_CLASS: &str = "HulkSmashOverlay";
+pub const OVERLAY_WINDOW_TITLE: &str = PRODUCT_NAME;
+pub const OVERLAY_WIDTH: i32 = 480;
+pub const OVERLAY_HEIGHT: i32 = 640;
+pub const OVERLAY_MARGIN: i32 = 24;
+
+/// Helper status vocabulary used for the tray tooltip, diagnostics, and the
+/// overlay's status text. Hulk-Smash owns these strings; they map the observed
+/// status categories without reusing target branding.
+pub const STATUS_ACCOUNT_CHECK_UNAVAILABLE: &str = "Account check unavailable";
+pub const STATUS_ACCESS_PAUSED: &str = "Access paused";
+pub const STATUS_NO_ACTIVE_TIME: &str = "No active time";
+pub const STATUS_SIGN_IN_PENDING: &str = "Sign-in pending";
+pub const STATUS_CHECKOUT_UNAVAILABLE: &str = "Checkout unavailable";
+pub const STATUS_UPDATE_REQUIRED: &str = "Hulk-Smash update required";
+pub const STATUS_READY: &str = "Hulk-Smash is ready";
+pub const STATUS_ACCOUNT_FILES_UNAVAILABLE: &str = "Account files are unavailable";
+
+/// Diagnostic event names used by helper self-checks and recorded for the
+/// Diagnostics view. Persisted/uploaded telemetry is added in Milestone 5.
+pub const DIAG_EVENT_APP_LAUNCH: &str = "app_launch";
+pub const DIAG_EVENT_APP_QUIT: &str = "app_quit";
+pub const DIAG_EVENT_OVERLAY_SHOW: &str = "overlay_show";
+pub const DIAG_EVENT_OVERLAY_HIDE: &str = "overlay_hide";
+pub const DIAG_EVENT_ZORDER_OK: &str = "zorder_ok";
+pub const DIAG_EVENT_ZORDER_LOST: &str = "zorder_lost";
+pub const DIAG_EVENT_CAPTURE_CHECK: &str = "capture_check";
+pub const DIAG_EVENT_CAPTURE_EXCLUDED: &str = "capture_excluded";
+pub const DIAG_EVENT_CAPTURE_VISIBLE: &str = "capture_visible";
+pub const DIAG_EVENT_PLACEMENT_OK: &str = "overlay_placement_ok";
+pub const DIAG_EVENT_PLACEMENT_FAILED: &str = "overlay_placement_failed";
+pub const DIAG_EVENT_LDB_DISCOVERED: &str = "ldb_discovered";
+pub const DIAG_EVENT_LDB_MISSING: &str = "ldb_missing";
+pub const DIAG_EVENT_HOTKEY_FAILED: &str = "hotkey_register_failed";
+pub const DIAG_EVENT_CTRL_SHIFT_B: &str = "hotkey_ctrl_shift_b";
+pub const DIAG_EVENT_CONTROL_STOP: &str = "control_stop";
+pub const DIAG_EVENT_MUTEX_ACQUIRED: &str = "mutex_ok";
+pub const DIAG_EVENT_SINGLE_INSTANCE: &str = "single_instance";
+pub const DIAGNOSTIC_EVENT_LIMIT: usize = 256;
+
 /// Fixed LockDown Browser locations checked before staging the third-party MSI.
 /// These are external discovery paths, not Hulk-Smash install locations.
 pub const LOCKDOWN_BROWSER_EXE_PATHS: [&str; 2] = [
     r"C:\Program Files\Respondus\LockDown Browser\LockDownBrowser.exe",
     r"C:\Program Files (x86)\Respondus\LockDown Browser\LockDownBrowser.exe",
 ];
+
+/// External LockDown Browser discovery inputs. These strings describe the
+/// third-party browser Hulk-Smash detects; they are never used for Hulk-Smash's
+/// own namespace, paths, or registry registrations.
+pub const LOCKDOWN_BROWSER_EXE_FILE_NAME: &str = "LockDownBrowser.exe";
+pub const LOCKDOWN_BROWSER_CANDIDATE_NAMES: [&str; 3] = [
+    "LockDownBrowser.exe",
+    "LockDownBrowserOEM.exe",
+    "LockDown Browser.exe",
+];
+pub const LOCKDOWN_BROWSER_PROGRAM_FILES_ENV_VARS: [&str; 3] =
+    ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"];
+pub const LOCKDOWN_BROWSER_RELATIVE_PATHS: [&str; 2] = [
+    r"Respondus\LockDown Browser\LockDownBrowser.exe",
+    r"LockDown Browser\LockDownBrowser.exe",
+];
+pub const LOCKDOWN_BROWSER_APP_PATHS_KEYS: [&str; 2] = [
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\LockDownBrowser.exe",
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\LockDownBrowser.exe",
+];
+pub const LOCKDOWN_BROWSER_UNINSTALL_KEYS: [&str; 2] = [
+    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+];
+pub const LOCKDOWN_BROWSER_REGISTRY_MATCH_TERMS: [&str; 2] = ["Respondus", "LockDown"];
+pub const LOCKDOWN_BROWSER_START_MENU_RELATIVE_PATH: &str =
+    r"Microsoft\Windows\Start Menu\Programs";
 
 /// Hulk-Smash-owned HTTPS endpoints. The `.invalid` defaults are reserved
 /// documentation placeholders that never resolve; replace them before backend
@@ -238,6 +339,384 @@ pub fn start_menu_shortcut_path(programs_dir: &Path) -> PathBuf {
 /// Quote a path for a Windows command line.
 pub fn quote_path(path: &Path) -> String {
     format!("\"{}\"", path.display())
+}
+
+/// Validates a LockDown Browser candidate using Windows file-version APIs.
+/// A candidate must be an existing file with a parseable `VS_FIXEDFILEINFO`
+/// block; discovery never executes or loads the third-party browser binary.
+pub(crate) fn lockdown_browser_file_valid(path: &Path) -> bool {
+    if !is_lockdown_candidate_name(path) || !path.is_file() {
+        return false;
+    }
+    let path_wide = wide_string(&path.to_string_lossy());
+    unsafe {
+        let mut handle = 0_u32;
+        let size = GetFileVersionInfoSizeW(PCWSTR(path_wide.as_ptr()), Some(&mut handle));
+        if size == 0 {
+            return false;
+        }
+        let mut data = vec![0_u8; size as usize];
+        if GetFileVersionInfoW(
+            PCWSTR(path_wide.as_ptr()),
+            Some(handle),
+            size,
+            data.as_mut_ptr().cast(),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let root = wide_string("\\");
+        let mut pointer: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut length = 0_u32;
+        if !VerQueryValueW(
+            data.as_ptr().cast(),
+            PCWSTR(root.as_ptr()),
+            &mut pointer,
+            &mut length,
+        )
+        .as_bool()
+        {
+            return false;
+        }
+        if pointer.is_null() || (length as usize) < size_of::<VS_FIXEDFILEINFO>() {
+            return false;
+        }
+        let info = &*(pointer.cast::<VS_FIXEDFILEINFO>());
+        info.dwSignature == 0xFEEF04BD && info.dwStrucVersion != 0
+    }
+}
+
+fn is_lockdown_candidate_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    LOCKDOWN_BROWSER_CANDIDATE_NAMES
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
+}
+
+fn find_first_valid(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|path| lockdown_browser_file_valid(path))
+        .cloned()
+}
+
+/// Discovers an installed LockDown Browser executable using the fixed
+/// Program Files paths, Program Files environment roots, App Paths registry
+/// values, Uninstall registry entries matching Respondus/LockDown, and Start
+/// Menu shortcut targets. Only external discovery is performed; Hulk-Smash
+/// never modifies the discovered installation.
+pub(crate) fn discover_lockdown_browser() -> Option<PathBuf> {
+    let fixed: Vec<PathBuf> = LOCKDOWN_BROWSER_EXE_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    if let Some(path) = find_first_valid(&fixed) {
+        return Some(path);
+    }
+
+    let mut program_files_candidates = Vec::new();
+    for variable in LOCKDOWN_BROWSER_PROGRAM_FILES_ENV_VARS {
+        if let Some(root) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
+            for relative in LOCKDOWN_BROWSER_RELATIVE_PATHS {
+                program_files_candidates.push(PathBuf::from(&root).join(relative));
+            }
+        }
+    }
+    if let Some(path) = find_first_valid(&program_files_candidates) {
+        return Some(path);
+    }
+
+    for key in LOCKDOWN_BROWSER_APP_PATHS_KEYS {
+        if let Some(value) = read_hklm_string(key, None) {
+            let candidate = PathBuf::from(trim_quoted(&value));
+            if lockdown_browser_file_valid(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(path) = discover_from_uninstall_keys() {
+        return Some(path);
+    }
+
+    discover_from_start_menu_links()
+}
+
+fn discover_from_uninstall_keys() -> Option<PathBuf> {
+    for key in LOCKDOWN_BROWSER_UNINSTALL_KEYS {
+        let subkeys = enum_hklm_subkeys(key);
+        for subkey in subkeys {
+            let path = format!(r"{key}\{subkey}");
+            let mut values = Vec::new();
+            for value_name in [
+                "DisplayName",
+                "Publisher",
+                "InstallLocation",
+                "DisplayIcon",
+                "UninstallString",
+            ] {
+                if let Some(value) = read_hklm_string(&path, Some(value_name)) {
+                    values.push(value);
+                }
+            }
+            let matched = values.iter().any(|value| {
+                LOCKDOWN_BROWSER_REGISTRY_MATCH_TERMS
+                    .iter()
+                    .any(|term| value.to_lowercase().contains(&term.to_lowercase()))
+            }) || {
+                let lower = subkey.to_lowercase();
+                LOCKDOWN_BROWSER_REGISTRY_MATCH_TERMS
+                    .iter()
+                    .any(|term| lower.contains(&term.to_lowercase()))
+            };
+            if !matched {
+                continue;
+            }
+
+            let mut candidates = Vec::new();
+            for value in &values {
+                if let Some(candidate) = candidate_from_registry_path(value) {
+                    candidates.push(candidate);
+                }
+            }
+            if let Some(path) = find_first_valid(&candidates) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn candidate_from_registry_path(value: &str) -> Option<PathBuf> {
+    let trimmed = trim_quoted(value.trim());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = PathBuf::from(trimmed);
+    if is_lockdown_candidate_name(&direct) {
+        return Some(direct);
+    }
+    let executable = if trimmed.starts_with('"') {
+        trimmed
+            .trim_start_matches('"')
+            .split('"')
+            .next()
+            .unwrap_or(trimmed)
+            .to_owned()
+    } else {
+        let lower = trimmed.to_lowercase();
+        match lower.find(".exe") {
+            Some(index) => trimmed[..index + 4].to_owned(),
+            None => trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or(trimmed)
+                .to_owned(),
+        }
+    };
+    let executable_path = PathBuf::from(trim_quoted(&executable).trim());
+    let directory = if executable_path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+    {
+        executable_path.parent().map(Path::to_path_buf)
+    } else {
+        Some(executable_path)
+    }?;
+    LOCKDOWN_BROWSER_CANDIDATE_NAMES
+        .iter()
+        .map(|name| directory.join(name))
+        .find(|path| lockdown_browser_file_valid(path))
+}
+
+fn discover_from_start_menu_links() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(program_data) = std::env::var_os("ProgramData").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(program_data).join(LOCKDOWN_BROWSER_START_MENU_RELATIVE_PATH));
+    }
+    if let Some(app_data) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(app_data).join(LOCKDOWN_BROWSER_START_MENU_RELATIVE_PATH));
+    }
+
+    for root in roots {
+        if let Some(path) = find_start_menu_link_target(&root, 0) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_start_menu_link_target(directory: &Path, depth: usize) -> Option<PathBuf> {
+    const MAX_DEPTH: usize = 6;
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let entries = fs::read_dir(directory).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => continue,
+        };
+        if file_type.is_dir() {
+            if let Some(found) = find_start_menu_link_target(&path, depth + 1) {
+                return Some(found);
+            }
+            continue;
+        }
+        let is_link = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"));
+        if !is_link {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .to_lowercase();
+        if !LOCKDOWN_BROWSER_REGISTRY_MATCH_TERMS
+            .iter()
+            .any(|term| stem.contains(&term.to_lowercase()))
+        {
+            continue;
+        }
+        if let Some(target) = resolve_shell_link(&path) {
+            if lockdown_browser_file_valid(&target) {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_shell_link(link_path: &Path) -> Option<PathBuf> {
+    let link_wide = wide_string(&link_path.to_string_lossy());
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let uninitialize = hr.is_ok();
+        let link: Result<IShellLinkW, _> = CoCreateInstance(
+            &ShellLink,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_INPROC_SERVER,
+        );
+        let result = link.ok().and_then(|link| {
+            let persist: IPersistFile = link.cast().ok()?;
+            persist.Load(PCWSTR(link_wide.as_ptr()), STGM_READ).ok()?;
+            let mut buffer = [0_u16; 32768];
+            link.GetPath(&mut buffer, std::ptr::null_mut(), 0).ok()?;
+            let length = buffer
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(buffer.len());
+            if length == 0 {
+                return None;
+            }
+            Some(PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
+        });
+        if uninitialize {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+fn trim_quoted(value: &str) -> &str {
+    value.trim().trim_matches('"')
+}
+
+fn read_hklm_string(subkey: &str, value_name: Option<&str>) -> Option<String> {
+    let subkey_wide = wide_string(subkey);
+    let value_wide = value_name.map(wide_string);
+    let value_pointer = value_wide
+        .as_ref()
+        .map_or_else(PCWSTR::null, |value| PCWSTR(value.as_ptr()));
+    const FLAGS: windows::Win32::System::Registry::REG_ROUTINE_FLAGS =
+        windows::Win32::System::Registry::REG_ROUTINE_FLAGS(
+            RRF_RT_REG_SZ.0 | RRF_RT_REG_EXPAND_SZ.0,
+        );
+    unsafe {
+        let mut size = 0_u32;
+        let status = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_wide.as_ptr()),
+            value_pointer,
+            FLAGS,
+            None,
+            None,
+            Some(&mut size),
+        );
+        if status != ERROR_SUCCESS || size < 2 {
+            return None;
+        }
+        let mut buffer = vec![0_u16; (size as usize).div_ceil(2) + 1];
+        let mut size_bytes = (buffer.len() * 2) as u32;
+        let status = RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_wide.as_ptr()),
+            value_pointer,
+            FLAGS,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size_bytes),
+        );
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let length = (size_bytes as usize / 2).min(buffer.len());
+        let end = buffer[..length]
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(length);
+        Some(String::from_utf16_lossy(&buffer[..end]))
+    }
+}
+
+fn enum_hklm_subkeys(parent: &str) -> Vec<String> {
+    let parent_wide = wide_string(parent);
+    let mut names = Vec::new();
+    unsafe {
+        let mut key = HKEY(std::ptr::null_mut());
+        let status = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(parent_wide.as_ptr()),
+            None,
+            KEY_READ,
+            &mut key,
+        );
+        if status != ERROR_SUCCESS {
+            return names;
+        }
+        let mut index = 0_u32;
+        loop {
+            let mut name = [0_u16; 256];
+            let mut length = name.len() as u32;
+            let status = RegEnumKeyExW(
+                key,
+                index,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut length,
+                None,
+                None,
+                None,
+                None,
+            );
+            index += 1;
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status == ERROR_SUCCESS && length > 0 {
+                names.push(String::from_utf16_lossy(&name[..length as usize]));
+            }
+        }
+        let _ = RegCloseKey(key);
+    }
+    names
 }
 
 /// Value written to the per-user Run key: the installed helper path.
@@ -1169,6 +1648,41 @@ mod tests {
             !exists,
             "deferred self-delete command did not remove the file"
         );
+    }
+
+    #[test]
+    fn lockdown_browser_candidate_names_are_constrained() {
+        assert!(is_lockdown_candidate_name(Path::new(
+            r"C:\Program Files\Respondus\LockDown Browser\LockDownBrowser.exe"
+        )));
+        assert!(is_lockdown_candidate_name(Path::new(
+            r"C:\Program Files\Respondus\LockDown Browser\LockDownBrowserOEM.exe"
+        )));
+        assert!(is_lockdown_candidate_name(Path::new(
+            r"C:\Program Files\Respondus\LockDown Browser\LockDown Browser.exe"
+        )));
+        assert!(!is_lockdown_candidate_name(Path::new(
+            r"C:\Program Files\Respondus\LockDown Browser\other.exe"
+        )));
+        assert!(!is_lockdown_candidate_name(Path::new(
+            r"C:\Program Files\Respondus\LockDown Browser\LockDownBrowser.dll"
+        )));
+    }
+
+    #[test]
+    fn lockdown_browser_version_validation_rejects_bogus_files() {
+        let directory = std::env::temp_dir().join(format!(
+            "hulk-smash-ldb-version-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("create LDB version test directory");
+        let fake = directory.join("LockDownBrowser.exe");
+        fs::write(&fake, b"not a PE file").expect("write bogus candidate");
+        assert!(!lockdown_browser_file_valid(&fake));
+        let missing = directory.join("missing.exe");
+        assert!(!lockdown_browser_file_valid(&missing));
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]
