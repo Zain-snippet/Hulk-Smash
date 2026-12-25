@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Native Windows installer and overlay helper for Hulk-Smash"
+build = "build.rs"
 publish = false
 
 [lib]
@@ -43,6 +44,11 @@ windows = { version = "0.62.2", features = [
 
 [build-dependencies]
 embed-resource = "3.0.12"
+
+[lints.cargo]
+# serde, serde_json, and webview2-com are planned direct dependencies for later
+# milestones; their use is intentionally absent from the Milestone 1 stubs.
+unused_dependencies = "allow"
 
 [profile.release]
 opt-level = "s"
