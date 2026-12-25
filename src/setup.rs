@@ -1,5 +1,5 @@
-//! Setup, LockDown Browser MSI hand-off, registration, and uninstall entry
-//! point for Hulk-Smash.
+//! Setup, optional LockDown Browser MSI hand-off, registration, and uninstall
+//! entry point for Hulk-Smash.
 //!
 //! Setup runs at the user's normal token. Only `msiexec.exe` is launched
 //! elevated, through `ShellExecuteExW("runas", ...)`. The shared uninstall
@@ -19,6 +19,13 @@ use crate::shared::{
     MSG_SHORTCUT_FAILED, MSG_STAGE_FILES_FAILED, MsiOutcome, NoticeKind, SetupHost, SystemHost,
 };
 
+/// Feature toggle for Respondus LockDown Browser.
+///
+/// Disabled by default so setup completes with just Hulk-Smash. To require and
+/// install LockDown Browser again, set this to `true` and rebuild with the MSI
+/// embedded (see `scripts/build-release.ps1 -MsiPath ...`).
+pub const INSTALL_LOCKDOWN_BROWSER: bool = false;
+
 /// Parses the command line and runs setup or the shared uninstall routine.
 pub fn run() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -36,7 +43,20 @@ fn run_with_host(args: &[OsString], host: &mut dyn SetupHost) -> bool {
 }
 
 fn run_install(quiet: bool, host: &mut dyn SetupHost) -> bool {
-    match perform_install(host, quiet) {
+    install_with_ldb(quiet, host, INSTALL_LOCKDOWN_BROWSER)
+}
+
+#[cfg(test)]
+fn run_install_with_ldb(
+    quiet: bool,
+    host: &mut dyn SetupHost,
+    install_lockdown_browser: bool,
+) -> bool {
+    install_with_ldb(quiet, host, install_lockdown_browser)
+}
+
+fn install_with_ldb(quiet: bool, host: &mut dyn SetupHost, install_lockdown_browser: bool) -> bool {
+    match perform_install(host, quiet, install_lockdown_browser) {
         Ok(()) => {
             if !quiet {
                 host.notify(NoticeKind::Information, MSG_INSTALL_SUCCESS);
@@ -52,7 +72,11 @@ fn run_install(quiet: bool, host: &mut dyn SetupHost) -> bool {
     }
 }
 
-fn perform_install(host: &mut dyn SetupHost, quiet: bool) -> Result<(), String> {
+fn perform_install(
+    host: &mut dyn SetupHost,
+    quiet: bool,
+    lockdown_browser_enabled: bool,
+) -> Result<(), String> {
     let local_app_data = host
         .local_app_data()
         .map_err(|_| MSG_LOCALAPPDATA_UNAVAILABLE.to_owned())?;
@@ -83,7 +107,13 @@ fn perform_install(host: &mut dyn SetupHost, quiet: bool) -> Result<(), String> 
         }
     }
 
-    if !lockdown_browser_present(host) {
+    // LockDown Browser is optional and disabled by default. It only runs when
+    // the toggle is enabled, the MSI payload is embedded, and the browser is
+    // not already installed. Otherwise proceed directly with Hulk-Smash.
+    if lockdown_browser_enabled
+        && host.resource_exists(shared::RESOURCE_ID_LDB_MSI)
+        && !lockdown_browser_present(host)
+    {
         install_lockdown_browser(host, quiet)?;
     }
 
@@ -539,10 +569,63 @@ mod tests {
     }
 
     #[test]
-    fn normal_install_stages_msi_registers_and_launches_in_order() {
+    fn default_install_skips_lockdown_browser_and_stages_registers_launches_in_order() {
         let mut host = FakeHost::new("normal-install");
 
         assert!(run_install(false, &mut host));
+
+        let root = host.installed_root();
+        let app = host.installed_app();
+        let data = host.installed_data();
+        let helper = host.installed_helper();
+        let loader = host.installed_loader();
+        assert!(root.is_dir() && app.is_dir() && data.is_dir());
+        assert_eq!(fs::read(&helper).expect("read helper"), b"helper-payload");
+        assert_eq!(fs::read(&loader).expect("read loader"), b"loader-payload");
+        assert_eq!(host.attempts(shared::RESOURCE_ID_HELPER), 1);
+        assert_eq!(host.attempts(shared::RESOURCE_ID_WEBVIEW2_LOADER), 1);
+        assert_eq!(host.attempts(shared::RESOURCE_ID_LDB_MSI), 0);
+        assert!(host.sleeps.is_empty());
+
+        let temp_msi = shared::temp_msi_path(&host.temp_dir);
+        assert!(host.msi_launches.is_empty());
+        assert!(host.msi_quiet.is_empty());
+        assert!(!temp_msi.exists());
+
+        let desktop = host.desktop_shortcut();
+        let start_menu = host.start_menu_shortcut();
+        let expected_record = ShortcutRecord {
+            target: helper.clone(),
+            working_dir: app.clone(),
+            description: shared::PRODUCT_NAME.to_owned(),
+        };
+        assert_eq!(host.shortcuts.get(&desktop), Some(&expected_record));
+        assert_eq!(host.shortcuts.get(&start_menu), Some(&expected_record));
+        assert_eq!(host.run_entry.as_ref(), Some(&helper));
+        assert_eq!(host.uninstall_entry.as_ref(), Some(&helper));
+        assert_eq!(host.helper_launches, vec![(helper, app)]);
+        assert_eq!(host.self_delete_calls, Vec::<PathBuf>::new());
+        assert_eq!(host.notices, vec![info(shared::MSG_INSTALL_SUCCESS)]);
+        assert_eq!(
+            host.events,
+            [
+                "stop",
+                "write:101",
+                "write:102",
+                "shortcut",
+                "shortcut",
+                "run-entry",
+                "uninstall-entry",
+                "launch",
+            ]
+        );
+    }
+
+    #[test]
+    fn enabled_lockdown_browser_install_stages_msi_registers_and_launches_in_order() {
+        let mut host = FakeHost::new("enabled-install");
+
+        assert!(run_install_with_ldb(false, &mut host, true));
 
         let root = host.installed_root();
         let app = host.installed_app();
@@ -609,13 +692,18 @@ mod tests {
         assert!(run_install(true, &mut host));
 
         assert!(host.notices.is_empty());
-        assert_eq!(host.msi_launches.len(), 1);
-        assert_eq!(host.msi_quiet, vec![true]);
+        assert!(host.msi_launches.is_empty());
         assert!(host.installed_helper().is_file());
         assert!(host.installed_loader().is_file());
         assert_eq!(host.shortcuts.len(), 2);
         assert_eq!(host.helper_launches.len(), 1);
         assert_eq!(host.run_entry.as_ref(), Some(&host.installed_helper()));
+
+        let mut enabled_host = FakeHost::new("quiet-enabled-install");
+        assert!(run_install_with_ldb(true, &mut enabled_host, true));
+        assert!(enabled_host.notices.is_empty());
+        assert_eq!(enabled_host.msi_launches.len(), 1);
+        assert_eq!(enabled_host.msi_quiet, vec![true]);
     }
 
     #[test]
@@ -654,7 +742,7 @@ mod tests {
         host.add_lockdown_browser_marker();
         host.resources.remove(&shared::RESOURCE_ID_LDB_MSI);
 
-        assert!(run_install(false, &mut host));
+        assert!(run_install_with_ldb(false, &mut host, true));
 
         assert!(host.msi_launches.is_empty());
         assert!(!host.events_contain("msi"));
@@ -698,7 +786,7 @@ mod tests {
             .write_failures_remaining
             .insert(shared::RESOURCE_ID_HELPER, 9);
 
-        assert!(run_install(true, &mut succeeding));
+        assert!(run_install_with_ldb(true, &mut succeeding, true));
 
         assert_eq!(succeeding.attempts(shared::RESOURCE_ID_HELPER), 10);
         assert_eq!(succeeding.sleeps.len(), 9);
@@ -719,7 +807,7 @@ mod tests {
             .write_failures_remaining
             .insert(shared::RESOURCE_ID_HELPER, 10);
 
-        assert!(!run_install(false, &mut failing));
+        assert!(!run_install_with_ldb(false, &mut failing, true));
 
         assert_eq!(failing.attempts(shared::RESOURCE_ID_HELPER), 10);
         assert_eq!(failing.sleeps.len(), 9);
@@ -741,28 +829,34 @@ mod tests {
     }
 
     #[test]
-    fn missing_msi_slot_reports_an_actionable_error_and_does_not_register() {
+    fn missing_msi_slot_is_skipped_and_install_continues() {
         let mut host = FakeHost::new("missing-msi");
         host.resources.remove(&shared::RESOURCE_ID_LDB_MSI);
 
-        assert!(!run_install(false, &mut host));
+        assert!(run_install(false, &mut host));
 
-        assert_eq!(host.notices, vec![error(shared::MSG_LDB_MSI_MISSING)]);
+        assert_eq!(host.notices, vec![info(shared::MSG_INSTALL_SUCCESS)]);
         assert!(host.msi_launches.is_empty());
-        assert!(host.shortcuts.is_empty());
-        assert!(host.run_entry.is_none());
-        assert!(host.uninstall_entry.is_none());
-        assert!(host.helper_launches.is_empty());
+        assert_eq!(host.shortcuts.len(), 2);
+        assert_eq!(host.run_entry.as_ref(), Some(&host.installed_helper()));
+        assert_eq!(host.helper_launches.len(), 1);
         assert!(host.installed_helper().is_file());
         assert!(host.installed_loader().is_file());
         assert!(!shared::temp_msi_path(&host.temp_dir).exists());
         assert_eq!(host.stop_calls, 1);
 
-        let mut quiet_host = FakeHost::new("missing-msi-quiet");
-        quiet_host.resources.remove(&shared::RESOURCE_ID_LDB_MSI);
-        assert!(!run_install(true, &mut quiet_host));
-        assert!(quiet_host.notices.is_empty());
-        assert!(quiet_host.shortcuts.is_empty());
+        // Even with LockDown Browser enabled, a missing embedded MSI is skipped
+        // rather than treated as a fatal setup error.
+        let mut enabled_host = FakeHost::new("missing-msi-enabled");
+        enabled_host.resources.remove(&shared::RESOURCE_ID_LDB_MSI);
+        assert!(run_install_with_ldb(false, &mut enabled_host, true));
+        assert_eq!(
+            enabled_host.notices,
+            vec![info(shared::MSG_INSTALL_SUCCESS)]
+        );
+        assert!(enabled_host.msi_launches.is_empty());
+        assert_eq!(enabled_host.shortcuts.len(), 2);
+        assert_eq!(enabled_host.helper_launches.len(), 1);
     }
 
     #[test]
@@ -770,7 +864,7 @@ mod tests {
         let mut host = FakeHost::new("msi-failure");
         host.msi_outcomes.push_back(Ok(MsiOutcome::Failed(1603)));
 
-        assert!(!run_install(false, &mut host));
+        assert!(!run_install_with_ldb(false, &mut host, true));
 
         let expected_error = format!(
             "{} (msiexec exit code 1603). {}",
@@ -798,7 +892,7 @@ mod tests {
         quiet_host
             .msi_outcomes
             .push_back(Ok(MsiOutcome::Failed(1602)));
-        assert!(!run_install(true, &mut quiet_host));
+        assert!(!run_install_with_ldb(true, &mut quiet_host, true));
         assert!(quiet_host.notices.is_empty());
         assert!(!shared::temp_msi_path(&quiet_host.temp_dir).exists());
         assert!(quiet_host.shortcuts.is_empty());
@@ -809,7 +903,7 @@ mod tests {
         let mut timed_out = FakeHost::new("msi-timeout");
         timed_out.msi_outcomes.push_back(Ok(MsiOutcome::TimedOut));
 
-        assert!(!run_install(false, &mut timed_out));
+        assert!(!run_install_with_ldb(false, &mut timed_out, true));
 
         assert_eq!(
             timed_out.notices,
@@ -827,7 +921,7 @@ mod tests {
             "The operation was canceled by the user (Windows error 1223).".to_owned(),
         ));
 
-        assert!(!run_install(false, &mut launch_failed));
+        assert!(!run_install_with_ldb(false, &mut launch_failed, true));
 
         let expected_error = format!(
             "{} The operation was canceled by the user (Windows error 1223). {}",
@@ -1078,7 +1172,7 @@ mod tests {
         host.write_failures_remaining
             .insert(shared::RESOURCE_ID_LDB_MSI, 10);
 
-        assert!(!run_install(false, &mut host));
+        assert!(!run_install_with_ldb(false, &mut host, true));
 
         assert_eq!(host.notices, vec![error(shared::MSG_LDB_MSI_STAGE_FAILED)]);
         assert_eq!(host.attempts(shared::RESOURCE_ID_HELPER), 1);
