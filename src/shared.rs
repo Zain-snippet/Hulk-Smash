@@ -205,6 +205,7 @@ pub const MENU_ID_ADD_TIME: u32 = 4;
 pub const MENU_ID_RESET_LOCAL_ACCOUNT: u32 = 5;
 pub const MENU_ID_DIAGNOSTICS: u32 = 6;
 pub const MENU_ID_QUIT: u32 = 7;
+pub const MENU_ID_SHOW_MAIN: u32 = 8;
 
 /// Tray menu labels.
 pub const MENU_SHOW_HIDE_LABEL: &str = "Show / Hide (Ctrl+Alt+L)";
@@ -214,6 +215,7 @@ pub const MENU_ADD_TIME_LABEL: &str = "Add time";
 pub const MENU_RESET_LOCAL_ACCOUNT_LABEL: &str = "Reset local account...";
 pub const MENU_DIAGNOSTICS_LABEL: &str = "Diagnostics";
 pub const MENU_QUIT_LABEL: &str = "Quit (Ctrl+Alt+Q)";
+pub const MENU_SHOW_MAIN_LABEL: &str = "Open Hulk-Smash";
 
 /// Overlay window class, title, and bounded geometry.
 pub const OVERLAY_WINDOW_CLASS: &str = "HulkSmashOverlay";
@@ -318,6 +320,12 @@ pub const LOCKDOWN_BROWSER_START_MENU_RELATIVE_PATH: &str =
 /// features are implemented so no third-party service is reused.
 pub const SERVICE_BASE_URL: &str = "https://api.hulk-smash.invalid";
 pub const ASSISTANT_URL: &str = "https://assistant.hulk-smash.invalid/";
+
+/// Main window class and geometry.
+pub const MAIN_WINDOW_CLASS: &str = "HulkSmashMainWnd";
+pub const MAIN_WINDOW_TITLE: &str = "Hulk-Smash Helper";
+pub const MAIN_WINDOW_WIDTH: i32 = 480;
+pub const MAIN_WINDOW_HEIGHT: i32 = 320;
 
 /// Hulk-Smash API route surface (own service contract).
 pub const API_UPDATE_MANIFEST_PATH: &str = "/api/update/manifest";

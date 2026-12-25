@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetClientRect,
     GetCursorPos, GetMessageW, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
     GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IDYES, IsWindowVisible, KillTimer,
-    LoadCursorW, LoadIconW, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MF_SEPARATOR, MF_STRING,
+    LoadCursorW, LoadIconW, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO,
     MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
     SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
@@ -51,6 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZE,
     WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    MF_STRING,
 };
 use windows::core::PCWSTR;
 
@@ -154,6 +155,7 @@ enum MenuAction {
     ResetLocalAccount,
     Diagnostics,
     Quit,
+    ShowMainWindow,
     Unknown,
 }
 
@@ -166,6 +168,7 @@ fn menu_action(command_id: u32) -> MenuAction {
         shared::MENU_ID_RESET_LOCAL_ACCOUNT => MenuAction::ResetLocalAccount,
         shared::MENU_ID_DIAGNOSTICS => MenuAction::Diagnostics,
         shared::MENU_ID_QUIT => MenuAction::Quit,
+        shared::MENU_ID_SHOW_MAIN => MenuAction::ShowMainWindow,
         _ => MenuAction::Unknown,
     }
 }
@@ -216,6 +219,7 @@ fn control_message_is_stop(message: u32, registered_message: u32, wparam: usize)
 struct UiState {
     control: HWND,
     overlay: HWND,
+    main_window: HWND,
     tray_icon: windows::Win32::UI::WindowsAndMessaging::HICON,
     tray_added: bool,
     overlay_visible: bool,
@@ -226,6 +230,7 @@ struct UiState {
     diagnostics: VecDeque<String>,
     data_dir: Option<std::path::PathBuf>,
     telemetry: Option<telemetry::TelemetryStore>,
+    main_window_visible: bool,
 }
 
 thread_local! {
@@ -431,6 +436,62 @@ fn run_helper() -> Result<(), String> {
     let registered_control_message = unsafe {
         RegisterWindowMessageW(PCWSTR(wide_string(shared::CONTROL_MESSAGE_NAME).as_ptr()))
     };
+    // Create the main visible window.
+    let main_window_class = wide_string(shared::MAIN_WINDOW_CLASS);
+    let main_window_title = wide_string(shared::MAIN_WINDOW_TITLE);
+    let main_wnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(main_window_class.as_ptr()),
+            PCWSTR(main_window_title.as_ptr()),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            shared::MAIN_WINDOW_WIDTH,
+            shared::MAIN_WINDOW_HEIGHT,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    }
+    .map_err(|error| format!("creating main window failed: {error}"))?;
+
+    // Center the main window on the primary monitor.
+    let mut main_rect = RECT {
+        right: shared::MAIN_WINDOW_WIDTH,
+        bottom: shared::MAIN_WINDOW_HEIGHT,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromWindow(main_wnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor_ok = unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() };
+    if monitor_ok {
+        let work_width = info.rcWork.right - info.rcWork.left;
+        let work_height = info.rcWork.bottom - info.rcWork.top;
+        let left = info.rcWork.left + (work_width - (main_rect.right - main_rect.left)) / 2;
+        let top = info.rcWork.top + (work_height - (main_rect.bottom - main_rect.top)) / 2;
+        main_rect.left = left;
+        main_rect.top = top;
+        main_rect.right = left + (main_rect.right - main_rect.left);
+        main_rect.bottom = top + (main_rect.bottom - main_rect.top);
+        let _ = unsafe {
+            SetWindowPos(
+                main_wnd,
+                Some(HWND_TOPMOST),
+                main_rect.left,
+                main_rect.top,
+                main_rect.right - main_rect.left,
+                main_rect.bottom - main_rect.top,
+                SWP_NOACTIVATE,
+            )
+        };
+    }
+    let _ = unsafe { ShowWindow(main_wnd, SW_SHOW) };
+
     let tray_added = add_tray_icon(control, icon, shared::STATUS_READY);
     let local_app_data = std::env::var_os("LOCALAPPDATA")
         .filter(|value| !value.is_empty())
@@ -448,6 +509,7 @@ fn run_helper() -> Result<(), String> {
         *cell.borrow_mut() = Some(UiState {
             control,
             overlay,
+            main_window: main_wnd,
             tray_icon: icon,
             tray_added,
             overlay_visible: false,
@@ -458,6 +520,7 @@ fn run_helper() -> Result<(), String> {
             diagnostics: VecDeque::new(),
             data_dir,
             telemetry,
+            main_window_visible: true,
         });
     });
 
@@ -513,9 +576,10 @@ fn register_window_classes(
     let classes: [(
         &str,
         unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-    ); 2] = [
+    ); 3] = [
         (shared::CONTROL_WINDOW_CLASS, control_window_proc),
         (shared::OVERLAY_WINDOW_CLASS, overlay_window_proc),
+        (shared::MAIN_WINDOW_CLASS, main_window_proc),
     ];
     for (class, wndproc) in classes {
         let class_wide = wide_string(class);
@@ -622,6 +686,25 @@ fn unregister_hotkeys(control: HWND) {
             let _ = UnregisterHotKey(Some(control), id);
         }
     }
+}
+
+fn show_main_window() {
+    UI_STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.main_window_visible = true;
+            let _ = unsafe { ShowWindow(state.main_window, SW_SHOW) };
+            let _ = unsafe { SetForegroundWindow(state.main_window) };
+        }
+    });
+}
+
+fn hide_main_window() {
+    UI_STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.main_window_visible = false;
+            let _ = unsafe { ShowWindow(state.main_window, SW_HIDE) };
+        }
+    });
 }
 
 fn message_loop() {
@@ -879,6 +962,136 @@ fn paint_overlay(hwnd: HWND) {
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, COLORREF(0x00F0_F0F0));
         DrawTextW(hdc, &mut text, &mut text_rect, DT_CENTER | DT_WORDBREAK);
+        let _ = EndPaint(hwnd, &paint);
+    }
+}
+
+fn paint_main_window(hwnd: HWND) {
+    unsafe {
+        let mut paint = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut paint);
+
+        // Cream/off-white background fill
+        let brush = CreateSolidBrush(COLORREF(0x00f5f5eb));
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        FillRect(hdc, &client, brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+
+        // Status line - version and install location
+        let status = with_state(|state| state.status.clone()).unwrap_or_default();
+        let mut status_wide = wide_string(&status);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COLORREF(0x00212121)); // dark charcoal text
+
+        let mut text_rect = RECT {
+            left: client.left + 20,
+            top: client.top + 20,
+            right: client.right - 20,
+            bottom: client.bottom - 80,
+        };
+        DrawTextW(hdc, &mut status_wide, &mut text_rect, DT_WORDBREAK);
+
+        // App version line
+        let mut version_text = wide_string(&format!("Hulk-Smash v{}", shared::PACKAGE_VERSION));
+        let mut version_rect = RECT {
+            left: client.left + 20,
+            top: client.top + 80,
+            right: client.right - 20,
+            bottom: client.bottom - 40,
+        };
+        DrawTextW(hdc, &mut version_text, &mut version_rect, DT_WORDBREAK);
+
+        // Backend endpoint note
+        let mut endpoint_text = wide_string(&format!("Backend: {}", shared::SERVICE_BASE_URL));
+        let mut endpoint_rect = RECT {
+            left: client.left + 20,
+            top: client.top + 140,
+            right: client.right - 20,
+            bottom: client.bottom - 20,
+        };
+        SetTextColor(hdc, COLORREF(0x00666666)); // muted gray
+        DrawTextW(hdc, &mut endpoint_text, &mut endpoint_rect, DT_WORDBREAK);
+
+        // Action buttons area (simple rectangles with labels)
+        // Open Assistant button
+        let btn_y = client.bottom - 70;
+        let btn_height = 24;
+        let btn_width = 120;
+        let mut btn_rect = RECT {
+            left: client.left + 20,
+            top: btn_y,
+            right: client.left + 20 + btn_width,
+            bottom: btn_y + btn_height,
+        };
+        // Draw button background
+        let btn_brush = CreateSolidBrush(COLORREF(0x00E5E7EB));
+        FillRect(hdc, &btn_rect, btn_brush);
+        let _ = DeleteObject(HGDIOBJ(btn_brush.0));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COLORREF(0x001D1D1D));
+        let mut btn_text = wide_string("Open Assistant");
+        let _ = DrawTextW(
+            hdc,
+            &mut btn_text,
+            &mut btn_rect,
+            DT_CENTER,
+        );
+
+        // Check for Updates button
+        let mut btn2_rect = RECT {
+            left: client.left + 20 + btn_width + 20,
+            top: btn_y,
+            right: client.left + 20 + btn_width + 20 + btn_width,
+            bottom: btn_y + btn_height,
+        };
+        let btn2_brush = CreateSolidBrush(COLORREF(0x00E5E7EB));
+        FillRect(hdc, &btn2_rect, btn2_brush);
+        let _ = DeleteObject(HGDIOBJ(btn2_brush.0));
+        let mut btn2_text = wide_string("Check for Updates");
+        let _ = DrawTextW(
+            hdc,
+            &mut btn2_text,
+            &mut btn2_rect,
+            DT_CENTER,
+        );
+
+        // Hide to Tray button
+        let mut btn3_rect = RECT {
+            left: client.left + 20 + (btn_width + 20) * 2,
+            top: btn_y,
+            right: client.left + 20 + (btn_width + 20) * 3,
+            bottom: btn_y + btn_height,
+        };
+        let btn3_brush = CreateSolidBrush(COLORREF(0x00E5E7EB));
+        FillRect(hdc, &btn3_rect, btn3_brush);
+        let _ = DeleteObject(HGDIOBJ(btn3_brush.0));
+        let mut btn3_text = wide_string("Hide to Tray");
+        let _ = DrawTextW(
+            hdc,
+            &mut btn3_text,
+            &mut btn3_rect,
+            DT_CENTER,
+        );
+
+        // Quit button
+        let mut btn4_rect = RECT {
+            left: client.left + 20 + (btn_width + 20) * 3,
+            top: btn_y,
+            right: client.left + 20 + (btn_width + 20) * 4,
+            bottom: btn_y + btn_height,
+        };
+        let btn4_brush = CreateSolidBrush(COLORREF(0x00CFD8DC));
+        FillRect(hdc, &btn4_rect, btn4_brush);
+        let _ = DeleteObject(HGDIOBJ(btn4_brush.0));
+        let mut btn4_text = wide_string("Quit");
+        let _ = DrawTextW(
+            hdc,
+            &mut btn4_text,
+            &mut btn4_rect,
+            DT_CENTER,
+        );
+
         let _ = EndPaint(hwnd, &paint);
     }
 }
@@ -1187,20 +1400,9 @@ fn show_tray_menu(control: HWND) {
         Ok(menu) => menu,
         Err(_) => return,
     };
-    let items: [(u32, &str, u32); 7] = [
+    let items: [(u32, &str, u32); 4] = [
         (shared::MENU_ID_SHOW_HIDE, shared::MENU_SHOW_HIDE_LABEL, 0),
-        (shared::MENU_ID_SIGN_IN, shared::MENU_SIGN_IN_LABEL, 0),
-        (
-            shared::MENU_ID_CHECK_ACCOUNT,
-            shared::MENU_CHECK_ACCOUNT_LABEL,
-            0,
-        ),
-        (shared::MENU_ID_ADD_TIME, shared::MENU_ADD_TIME_LABEL, 0),
-        (
-            shared::MENU_ID_RESET_LOCAL_ACCOUNT,
-            shared::MENU_RESET_LOCAL_ACCOUNT_LABEL,
-            0,
-        ),
+        (shared::MENU_ID_SHOW_MAIN, shared::MENU_SHOW_MAIN_LABEL, 0),
         (
             shared::MENU_ID_DIAGNOSTICS,
             shared::MENU_DIAGNOSTICS_LABEL,
@@ -1218,9 +1420,6 @@ fn show_tray_menu(control: HWND) {
                 PCWSTR(label_wide.as_ptr()),
             )
         };
-        if id == shared::MENU_ID_RESET_LOCAL_ACCOUNT {
-            let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
-        }
     }
 
     let mut point = POINT::default();
@@ -1285,6 +1484,7 @@ fn handle_menu_action(control: HWND, command_id: u32) {
         }
         MenuAction::Diagnostics => show_diagnostics(),
         MenuAction::Quit => request_quit(control),
+        MenuAction::ShowMainWindow => show_main_window(),
         MenuAction::Unknown => {}
     }
 }
@@ -1321,14 +1521,14 @@ unsafe extern "system" fn control_window_proc(
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => toggle_overlay(),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main_window(),
                 _ => {}
             }
             LRESULT(0)
         }
         WM_COMMAND => {
-            let command_id = (wparam.0 & 0xFFFF) as u32;
-            handle_menu_action(hwnd, command_id);
+            let _command_id = (wparam.0 & 0xFFFF) as u32;
+            handle_menu_action(hwnd, _command_id);
             LRESULT(0)
         }
         shared::WORKER_EVENT_MESSAGE => {
@@ -1441,6 +1641,35 @@ unsafe extern "system" fn overlay_window_proc(
             place_overlay(hwnd);
             webview::sync_bounds(hwnd);
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn main_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CLOSE => {
+            // Hide to tray instead of quitting
+            hide_main_window();
+            LRESULT(0)
+        }
+        WM_SIZE => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        WM_COMMAND => {
+            let _command_id = (wparam.0 & 0xFFFF) as u32;
+            // Trap command IDs from buttons so the app doesn't crash;
+            // a full implementation would draw real buttons and handle
+            // their click semantics (Open Assistant, Check for Updates,
+            // Hide to Tray, Quit).
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            paint_main_window(hwnd);
+            LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
