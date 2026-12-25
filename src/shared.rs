@@ -6,13 +6,14 @@
 //! helper both go through the same stop/uninstall implementation.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::slice;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -144,6 +145,9 @@ pub const CONTROL_MESSAGE_NAME: &str = "HulkSmashMsg";
 /// Control-window message and `wParam` used to ask a running helper to exit.
 pub const CONTROL_STOP_MESSAGE: u32 = 0x8001;
 pub const CONTROL_STOP_WPARAM: usize = 2;
+/// Private control-window message posted by network worker threads when a
+/// worker result is queued for the UI thread.
+pub const WORKER_EVENT_MESSAGE: u32 = 0x8003;
 
 /// Bounded wait and retry values verified from the installer workflow.
 pub const STAGE_ATTEMPTS: u32 = 10;
@@ -197,8 +201,7 @@ pub const MENU_ID_RESET_LOCAL_ACCOUNT: u32 = 5;
 pub const MENU_ID_DIAGNOSTICS: u32 = 6;
 pub const MENU_ID_QUIT: u32 = 7;
 
-/// Tray menu labels. Account actions are present from Milestone 3 but remain
-/// disabled until the Milestone 5 account flow is available.
+/// Tray menu labels.
 pub const MENU_SHOW_HIDE_LABEL: &str = "Show / Hide (Ctrl+Alt+L)";
 pub const MENU_SIGN_IN_LABEL: &str = "Sign in";
 pub const MENU_CHECK_ACCOUNT_LABEL: &str = "Check account status";
@@ -249,6 +252,7 @@ pub const DIAG_EVENT_CTRL_SHIFT_B: &str = "hotkey_ctrl_shift_b";
 pub const DIAG_EVENT_CONTROL_STOP: &str = "control_stop";
 pub const DIAG_EVENT_MUTEX_ACQUIRED: &str = "mutex_ok";
 pub const DIAG_EVENT_SINGLE_INSTANCE: &str = "single_instance";
+pub const DIAG_EVENT_MESSAGE_LOOP_FAILED: &str = "message_loop_failed";
 pub const DIAG_EVENT_WEBVIEW_LOADER_MISSING: &str = "webview_loader_missing";
 pub const DIAG_EVENT_WEBVIEW_RUNTIME_MISSING: &str = "webview_runtime_missing";
 pub const DIAG_EVENT_WEBVIEW_READY: &str = "webview_ready";
@@ -320,6 +324,91 @@ pub const API_APP_CHECKOUT_LINK_PATH: &str = "/api/checkout-link";
 pub const API_TELEMETRY_PATH: &str = "/api/telemetry";
 pub const UPDATE_MANIFEST_PLATFORM: &str = "windows";
 
+/// Own client identity and purpose strings sent to the Hulk-Smash service.
+pub const SERVICE_CLIENT_APP_TOKEN: &str = "hulk-smash-desktop";
+pub const SERVICE_PRODUCT_ID: &str = "hulk-smash";
+pub const SERVICE_PURPOSE_ACCOUNT_CHECK: &str = "account_check";
+pub const SERVICE_PURPOSE_CHECKOUT: &str = "checkout";
+pub const HTTP_METHOD_GET: &str = "GET";
+pub const HTTP_METHOD_POST: &str = "POST";
+pub const HTTP_CONTENT_TYPE_JSON: &str = "application/json";
+pub const USER_AGENT_PREFIX: &str = "Hulk-Smash/";
+
+/// Hulk-Smash client User-Agent; package version comes only from `Cargo.toml`.
+pub fn user_agent() -> String {
+    format!("{USER_AGENT_PREFIX}{PACKAGE_VERSION}")
+}
+
+/// Account, session, and checkout result/status vocabulary. These map the
+/// observed account/session categories onto Hulk-Smash's own service contract.
+pub const AUTH_RESULT_READY: &str = "ready";
+pub const AUTH_RESULT_SIGN_IN_REQUIRED: &str = "Sign in required";
+pub const AUTH_RESULT_WAITING_SIGN_IN: &str = "Waiting for sign-in";
+pub const AUTH_RESULT_NETWORK_ERROR: &str = "Network error";
+pub const AUTH_RESULT_PAYMENT_REQUIRED: &str = "Payment required";
+pub const AUTH_RESULT_BUILD_REVOKED: &str = "This build was revoked";
+pub const AUTH_RESULT_DEVICE_MISMATCH: &str = "This account is bound to another device";
+pub const AUTH_RESULT_INVALID_RESPONSE: &str = "Invalid response";
+pub const AUTH_RESULT_INVALID_SIGNATURE: &str = "Invalid signature";
+pub const AUTH_RESULT_SIGN_IN_EXPIRED: &str = "Sign-in expired";
+pub const AUTH_RESULT_ACCOUNT_FILES_UNAVAILABLE: &str = "Account files are unavailable";
+pub const DEVICE_SESSION_STATUS_CONSUMED: &str = "consumed";
+pub const DEVICE_SESSION_STATUS_EXPIRED: &str = "expired";
+
+/// Additional user-facing status for the sign-in-required state.
+pub const STATUS_SIGN_IN_REQUIRED: &str = AUTH_RESULT_SIGN_IN_REQUIRED;
+
+/// Device fingerprint registry inputs and version prefix. The formatted
+/// fingerprint is `v2;guid=...;cpu=...;board=...;prod=...;vol=%08x`.
+pub const MACHINE_GUID_REGISTRY_SUBKEY: &str = r"SOFTWARE\Microsoft\Cryptography";
+pub const MACHINE_GUID_VALUE_NAME: &str = "MachineGuid";
+pub const CPU_INFO_REGISTRY_SUBKEY: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
+pub const CPU_NAME_VALUE_NAME: &str = "ProcessorNameString";
+pub const BIOS_INFO_REGISTRY_SUBKEY: &str = r"HARDWARE\DESCRIPTION\System\BIOS";
+pub const BASEBOARD_PRODUCT_VALUE_NAME: &str = "BaseBoardProduct";
+pub const SYSTEM_PRODUCT_VALUE_NAME: &str = "SystemProductName";
+pub const DEVICE_FINGERPRINT_PREFIX: &str = "v2";
+
+/// Update manifest query/event constants. `force=1` and `force=0` are the
+/// observed force/optional markers for Hulk-Smash's own manifest contract.
+pub const UPDATE_FORCE_TRUE: &str = "force=1";
+pub const UPDATE_FORCE_FALSE: &str = "force=0";
+pub const DIAG_EVENT_UPDATE_CHECK: &str = "update_check";
+pub const DIAG_EVENT_UPDATE_AVAILABLE: &str = "update_available";
+pub const DIAG_EVENT_UPDATE_FORCED: &str = "update_forced";
+pub const DIAG_EVENT_UPDATE_DOWNLOAD: &str = "update_download";
+pub const DIAG_EVENT_DEVICE_MISMATCH: &str = "device_mismatch";
+pub const DIAG_EVENT_AUTH_CHALLENGE: &str = "auth_challenge";
+pub const DIAG_EVENT_AUTH_SESSION_START: &str = "auth_session_start";
+pub const DIAG_EVENT_AUTH_SESSION_POLL: &str = "auth_session_poll";
+pub const DIAG_EVENT_AUTH_VALIDATE: &str = "auth_validate";
+pub const DIAG_EVENT_AUTH_CHECKOUT: &str = "auth_checkout";
+pub const DIAG_EVENT_AUTH_RESET: &str = "auth_reset";
+pub const DIAG_EVENT_AUTH_SIGN_IN: &str = "auth_sign_in";
+pub const DIAG_EVENT_AUTH_CHECK: &str = "auth_check";
+pub const DIAG_EVENT_AUTH_ADD_TIME: &str = "auth_add_time";
+pub const DIAG_EVENT_AUTH_FAILURE: &str = "auth_failure";
+pub const DIAG_EVENT_AUTH_BUSY: &str = "auth_busy";
+pub const DIAG_EVENT_UPDATE_CHECK_FAILED: &str = "update_check_failed";
+pub const DIAG_EVENT_UPDATE_DOWNLOAD_FAILED: &str = "update_download_failed";
+pub const DIAG_EVENT_TELEMETRY_UPLOAD: &str = "telemetry_upload";
+pub const DIAG_EVENT_TELEMETRY_UPLOAD_FAILED: &str = "telemetry_upload_failed";
+
+/// Telemetry queue, event-log, and upload bounds.
+pub const TELEMETRY_BATCH_SIZE: usize = 64;
+pub const TELEMETRY_QUEUE_LIMIT: usize = 1_024;
+pub const TELEMETRY_EVENT_LOG_LIMIT: usize = 512;
+pub const MAX_JSON_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Update and account notices.
+pub const MSG_UPDATE_OPTIONAL_PROMPT: &str = "A Hulk-Smash update is available. Install it now?";
+pub const MSG_UPDATE_FORCED: &str =
+    "A required Hulk-Smash update is available. Update Hulk-Smash to continue.";
+pub const MSG_UPDATE_DOWNLOAD_UNAVAILABLE: &str =
+    "This Hulk-Smash service does not define an update download/apply mechanism yet.";
+pub const MSG_RESET_LOCAL_ACCOUNT_CONFIRM: &str =
+    "Remove the local Hulk-Smash device key and saved credentials?";
+
 /// Quiet-aware setup and uninstall notices. Dialogs are never shown in quiet
 /// mode; the exit code still reports success or failure.
 pub const MSG_LOCALAPPDATA_UNAVAILABLE: &str = "LOCALAPPDATA is not available.";
@@ -385,9 +474,111 @@ pub fn start_menu_shortcut_path(programs_dir: &Path) -> PathBuf {
     programs_dir.join(SHORTCUT_FILE_NAME)
 }
 
+/// Opens a validated Hulk-Smash service URL (browser sign-in or checkout) in
+/// the user's default browser. Only HTTP(S) URLs without control characters
+/// or whitespace are accepted so server responses cannot launch local files
+/// or shells.
+pub fn open_browser_url(url: &str) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("Refusing to open a non-HTTP(S) URL.".to_owned());
+    }
+    if url.len() > 4096
+        || url
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err("Refusing to open a malformed URL.".to_owned());
+    }
+    let operation = wide_string(SHELL_VERB_OPEN);
+    let url_wide = wide_string(url);
+    let code = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(url_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+        .0 as isize
+    };
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW returned {code}"))
+    }
+}
+
 /// Quote a path for a Windows command line.
 pub fn quote_path(path: &Path) -> String {
     format!("\"{}\"", path.display())
+}
+
+static ATOMIC_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Writes `bytes` to a sibling temporary file named `<name>.<pid>.tmp`,
+/// flushes it, and atomically replaces `path`. Used for `device.key`,
+/// `credentials.dat`, and the NDJSON telemetry stores.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let _guard = ATOMIC_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| {
+        format!(
+            "failed to create directory {}: {error}",
+            parent.to_string_lossy()
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("path has no file name: {}", path.to_string_lossy()))?;
+    let mut temp_name = file_name.to_os_string();
+    temp_name.push(format!(".{}.tmp", std::process::id()));
+    let temp_path = path.with_file_name(temp_name);
+
+    let write_result = (|| -> Result<(), String> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp_path)
+            .map_err(|error| {
+                format!(
+                    "failed to create temporary file {}: {error}",
+                    temp_path.to_string_lossy()
+                )
+            })?;
+        file.write_all(bytes).map_err(|error| {
+            format!(
+                "failed to write temporary file {}: {error}",
+                temp_path.to_string_lossy()
+            )
+        })?;
+        file.sync_all().map_err(|error| {
+            format!(
+                "failed to flush temporary file {}: {error}",
+                temp_path.to_string_lossy()
+            )
+        })?;
+        drop(file);
+        fs::rename(&temp_path, path).map_err(|error| {
+            format!(
+                "failed to replace {} with {}: {error}",
+                path.to_string_lossy(),
+                temp_path.to_string_lossy()
+            )
+        })
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    write_result
 }
 
 /// Validates a LockDown Browser candidate using Windows file-version APIs.
@@ -1580,6 +1771,22 @@ fn schedule_self_delete_command(exe: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_opening_rejects_non_http_and_malformed_urls() {
+        for url in [
+            "",
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "https://assistant.hulk-smash.invalid/\r\n",
+            "https://assistant.hulk-smash.invalid/has space",
+        ] {
+            assert!(
+                open_browser_url(url).is_err(),
+                "expected rejection: {url:?}"
+            );
+        }
+    }
 
     #[test]
     fn quiet_and_uninstall_switches_are_recognized() {

@@ -1,9 +1,10 @@
 //! Native helper lifecycle integration tests: single-instance mutex, control
 //! window stop message, and clean exit without touching the user's profile.
 
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_ENDSESSION};
@@ -11,6 +12,29 @@ use windows::core::PCWSTR;
 
 const CONTROL_STOP_MESSAGE: u32 = 0x8001;
 const CONTROL_STOP_WPARAM: usize = 2;
+
+struct TempProfile(PathBuf);
+
+impl TempProfile {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "hulk-smash-helper-profile-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create isolated LOCALAPPDATA");
+        Self(dir)
+    }
+}
+
+impl Drop for TempProfile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -65,7 +89,9 @@ fn stop_helper(child: &mut Child) {
 #[test]
 fn helper_is_single_instance_and_stops_cleanly_on_control_message() {
     let binary = env!("CARGO_BIN_EXE_hulk-helper");
+    let profile = TempProfile::new();
     let mut first = Command::new(binary)
+        .env("LOCALAPPDATA", &profile.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -80,6 +106,7 @@ fn helper_is_single_instance_and_stops_cleanly_on_control_message() {
     // A second instance must observe the single-instance mutex and exit
     // successfully without creating its own control window.
     let mut second = Command::new(binary)
+        .env("LOCALAPPDATA", &profile.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -119,6 +146,7 @@ fn helper_is_single_instance_and_stops_cleanly_on_control_message() {
     // A new instance starts after the previous owner exits and stops cleanly
     // when signalled with the shared uninstall/stop control message.
     let mut second_run = Command::new(binary)
+        .env("LOCALAPPDATA", &profile.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

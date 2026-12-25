@@ -3,8 +3,9 @@
 //! Milestone 3 implements the single-instance mutex, hidden control window and
 //! message loop, tray icon/menu/status, global hotkeys, overlay lifecycle,
 //! placement/z-order/display-affinity/capture self-checks, LockDown Browser
-//! discovery, and clean stop/uninstall handoff. WebView2/input belong to
-//! Milestone 4 and account/update/telemetry services to Milestone 5.
+//! discovery, and clean stop/uninstall handoff. Milestone 4 adds WebView2/input
+//! and Milestone 5 adds account/update/telemetry services with blocking work on
+//! standard-library worker threads.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -12,6 +13,8 @@ use std::ffi::OsString;
 use std::mem::size_of;
 use std::process::ExitCode;
 use std::ptr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
@@ -38,11 +41,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GW_HWNDPREV, GWL_EXSTYLE, GetClientRect,
     GetCursorPos, GetMessageW, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
-    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IsWindowVisible, KillTimer,
-    LoadCursorW, LoadIconW, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IDYES, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadIconW, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO, MF_SEPARATOR, MF_STRING,
+    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
     WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
@@ -167,6 +170,43 @@ fn menu_action(command_id: u32) -> MenuAction {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountAction {
+    SignIn,
+    CheckAccount,
+    AddTime,
+    ResetLocalAccount,
+}
+
+impl AccountAction {
+    fn diagnostic_event(self) -> &'static str {
+        match self {
+            AccountAction::SignIn => shared::DIAG_EVENT_AUTH_SIGN_IN,
+            AccountAction::CheckAccount => shared::DIAG_EVENT_AUTH_CHECK,
+            AccountAction::AddTime => shared::DIAG_EVENT_AUTH_ADD_TIME,
+            AccountAction::ResetLocalAccount => shared::DIAG_EVENT_AUTH_RESET,
+        }
+    }
+}
+
+enum WorkerEvent {
+    Auth {
+        action: AccountAction,
+        outcome: auth::AuthOutcome,
+    },
+    UpdateDecision(update::UpdateDecision),
+    UpdateCheckFailed(String),
+    TelemetryUploaded {
+        uploaded: usize,
+        remaining: usize,
+    },
+    TelemetryUploadFailed(String),
+}
+
+static WORKER_EVENTS: Mutex<VecDeque<WorkerEvent>> = Mutex::new(VecDeque::new());
+static AUTH_BUSY: AtomicBool = AtomicBool::new(false);
+static TELEMETRY_UPLOAD_BUSY: AtomicBool = AtomicBool::new(false);
+
 fn control_message_is_stop(message: u32, registered_message: u32, wparam: usize) -> bool {
     let is_stop_message = message == shared::CONTROL_STOP_MESSAGE
         || (registered_message != 0 && message == registered_message);
@@ -184,6 +224,8 @@ struct UiState {
     hotkeys: Vec<i32>,
     status: String,
     diagnostics: VecDeque<String>,
+    data_dir: Option<std::path::PathBuf>,
+    telemetry: Option<telemetry::TelemetryStore>,
 }
 
 thread_local! {
@@ -194,13 +236,48 @@ fn with_state<R>(operation: impl FnOnce(&mut UiState) -> R) -> Option<R> {
     UI_STATE.with(|cell| cell.borrow_mut().as_mut().map(operation))
 }
 
-pub(crate) fn record_diagnostic(event: &str) {
+fn push_diagnostic_line(line: String) {
     with_state(|state| {
         if state.diagnostics.len() >= MAX_DIAGNOSTICS {
             state.diagnostics.pop_front();
         }
-        state.diagnostics.push_back(event.to_owned());
+        state.diagnostics.push_back(line);
     });
+}
+
+fn persist_diagnostic_event(event: &str, detail: Option<&str>) {
+    let store = with_state(|state| state.telemetry.clone()).flatten();
+    if let Some(store) = store {
+        let _ = match detail {
+            Some(detail) => store.record_event_with_detail(event, detail),
+            None => store.record_event(event),
+        };
+    }
+}
+
+/// Records a diagnostic event in the in-memory Diagnostics view and in the
+/// persisted telemetry event log/NDJSON queue.
+pub(crate) fn record_diagnostic(event: &str) {
+    push_diagnostic_line(event.to_owned());
+    persist_diagnostic_event(event, None);
+}
+
+fn record_diagnostic_with_detail(event: &str, detail: &str) {
+    let detail: String = detail.chars().take(256).collect();
+    push_diagnostic_line(format!("{event}: {detail}"));
+    persist_diagnostic_event(event, Some(&detail));
+}
+
+/// Records an event only in the in-memory Diagnostics view. Used when the
+/// event was already persisted by the service layer or when recording it in
+/// the upload queue would create a self-perpetuating upload event.
+fn record_local_diagnostic(event: &str) {
+    push_diagnostic_line(event.to_owned());
+}
+
+fn record_local_diagnostic_with_detail(event: &str, detail: &str) {
+    let detail: String = detail.chars().take(256).collect();
+    push_diagnostic_line(format!("{event}: {detail}"));
 }
 
 pub(crate) fn set_status(status: &str) {
@@ -262,6 +339,20 @@ fn show_notice(message: &str, error: bool) {
             windows::Win32::UI::WindowsAndMessaging::MB_OK | icon,
         );
     }
+}
+
+fn confirm_yes_no(message: &str) -> bool {
+    let message_wide = wide_string(message);
+    let caption_wide = wide_string(shared::PRODUCT_NAME);
+    let result = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message_wide.as_ptr()),
+            PCWSTR(caption_wide.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND,
+        )
+    };
+    result == IDYES
 }
 
 struct ComApartmentGuard;
@@ -341,6 +432,17 @@ fn run_helper() -> Result<(), String> {
         RegisterWindowMessageW(PCWSTR(wide_string(shared::CONTROL_MESSAGE_NAME).as_ptr()))
     };
     let tray_added = add_tray_icon(control, icon, shared::STATUS_READY);
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    let data_dir = local_app_data.as_deref().map(shared::data_dir);
+    // Persist telemetry only when the installed data directory already exists
+    // (created by setup), keeping raw development/test launches from creating
+    // profile state on their own.
+    let telemetry = data_dir
+        .clone()
+        .filter(|dir| dir.is_dir())
+        .map(telemetry::TelemetryStore::new);
 
     UI_STATE.with(|cell| {
         *cell.borrow_mut() = Some(UiState {
@@ -354,6 +456,8 @@ fn run_helper() -> Result<(), String> {
             hotkeys: Vec::new(),
             status: shared::STATUS_READY.to_owned(),
             diagnostics: VecDeque::new(),
+            data_dir,
+            telemetry,
         });
     });
 
@@ -369,9 +473,6 @@ fn run_helper() -> Result<(), String> {
     apply_capture_affinity(overlay);
     input::install_hook(control);
 
-    let local_app_data = std::env::var_os("LOCALAPPDATA")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from);
     match webview::start(overlay, local_app_data.as_deref()) {
         webview::StartOutcome::Ready => {}
         webview::StartOutcome::MissingLoader => {
@@ -397,6 +498,7 @@ fn run_helper() -> Result<(), String> {
         with_state(|state| state.timer_active = true);
     }
 
+    spawn_startup_workers(control);
     message_loop();
 
     cleanup_after_loop();
@@ -530,7 +632,7 @@ fn message_loop() {
             break;
         }
         if result.0 == -1 {
-            record_diagnostic("message_loop_failed");
+            record_diagnostic(shared::DIAG_EVENT_MESSAGE_LOOP_FAILED);
             break;
         }
         unsafe {
@@ -781,6 +883,293 @@ fn paint_overlay(hwnd: HWND) {
     }
 }
 
+fn post_worker_event(control_addr: isize, event: WorkerEvent) {
+    {
+        let mut queue = WORKER_EVENTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.push_back(event);
+    }
+    let control = HWND(control_addr as *mut std::ffi::c_void);
+    unsafe {
+        let _ = PostMessageW(
+            Some(control),
+            shared::WORKER_EVENT_MESSAGE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
+fn drain_worker_events(control: HWND) {
+    let events: Vec<WorkerEvent> = {
+        let mut queue = WORKER_EVENTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.drain(..).collect()
+    };
+    for event in events {
+        handle_worker_event(control, event);
+    }
+}
+
+fn handle_worker_event(control: HWND, event: WorkerEvent) {
+    match event {
+        WorkerEvent::Auth { action, outcome } => {
+            handle_auth_outcome(control, action, outcome);
+        }
+        WorkerEvent::UpdateDecision(decision) => {
+            handle_update_decision_ui(control, decision);
+        }
+        WorkerEvent::UpdateCheckFailed(detail) => {
+            record_local_diagnostic_with_detail(shared::DIAG_EVENT_UPDATE_CHECK_FAILED, &detail);
+            spawn_telemetry_upload_worker(control);
+        }
+        WorkerEvent::TelemetryUploaded {
+            uploaded,
+            remaining,
+        } => {
+            if uploaded > 0 {
+                record_local_diagnostic_with_detail(
+                    shared::DIAG_EVENT_TELEMETRY_UPLOAD,
+                    &format!("uploaded={uploaded} remaining={remaining}"),
+                );
+            }
+        }
+        WorkerEvent::TelemetryUploadFailed(detail) => {
+            record_local_diagnostic_with_detail(
+                shared::DIAG_EVENT_TELEMETRY_UPLOAD_FAILED,
+                &detail,
+            );
+        }
+    }
+}
+
+fn handle_auth_outcome(control: HWND, action: AccountAction, outcome: auth::AuthOutcome) {
+    if let Some(detail) = outcome.detail.as_deref() {
+        record_diagnostic_with_detail(shared::DIAG_EVENT_AUTH_FAILURE, detail);
+    } else {
+        record_local_diagnostic(action.diagnostic_event());
+    }
+    if action == AccountAction::CheckAccount
+        && outcome.result == shared::AUTH_RESULT_DEVICE_MISMATCH
+    {
+        record_local_diagnostic(shared::DIAG_EVENT_DEVICE_MISMATCH);
+    }
+    set_status(outcome.status);
+    if let Some(url) = outcome.open_url {
+        if let Err(error) = shared::open_browser_url(&url) {
+            record_local_diagnostic_with_detail(shared::DIAG_EVENT_AUTH_FAILURE, &error);
+            show_notice(&error, true);
+        }
+    }
+    spawn_telemetry_upload_worker(control);
+}
+
+struct DialogUpdatePresenter;
+
+impl update::UpdatePresenter for DialogUpdatePresenter {
+    fn offer_optional(&mut self, manifest: &update::UpdateManifest) -> bool {
+        let mut text = format!(
+            "{}\r\n\r\nv{}",
+            shared::MSG_UPDATE_OPTIONAL_PROMPT,
+            manifest.version
+        );
+        let notes: String = manifest
+            .notes
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take(512)
+            .collect();
+        if !notes.trim().is_empty() {
+            text.push_str("\r\n\r\n");
+            text.push_str(notes.trim());
+        }
+        confirm_yes_no(&text)
+    }
+
+    fn require_forced(&mut self, manifest: &update::UpdateManifest) {
+        let mut text = format!("{}\r\n\r\nv{}", shared::MSG_UPDATE_FORCED, manifest.version);
+        let notes: String = manifest
+            .notes
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take(512)
+            .collect();
+        if !notes.trim().is_empty() {
+            text.push_str("\r\n\r\n");
+            text.push_str(notes.trim());
+        }
+        show_notice(&text, false);
+    }
+}
+
+fn apply_update_and_notify(manifest: &update::UpdateManifest) {
+    let telemetry = with_state(|state| state.telemetry.clone()).flatten();
+    match update::apply_update(manifest, telemetry.as_ref()) {
+        Ok(()) => {}
+        Err(error) => {
+            record_local_diagnostic_with_detail(
+                shared::DIAG_EVENT_UPDATE_DOWNLOAD_FAILED,
+                &error.to_string(),
+            );
+            show_notice(&error.to_string(), false);
+        }
+    }
+}
+
+fn handle_update_decision_ui(control: HWND, decision: update::UpdateDecision) {
+    let mut presenter = DialogUpdatePresenter;
+    match update::handle_update_decision(decision, &mut presenter) {
+        update::UpdateAction::None | update::UpdateAction::OptionalDismissed => {}
+        update::UpdateAction::OptionalAccepted(manifest) => {
+            apply_update_and_notify(&manifest);
+        }
+        update::UpdateAction::Forced(manifest) => {
+            set_status(shared::STATUS_UPDATE_REQUIRED);
+            apply_update_and_notify(&manifest);
+        }
+    }
+    spawn_telemetry_upload_worker(control);
+}
+
+fn spawn_startup_workers(control: HWND) {
+    // Only restore account/update/telemetry state when setup has created the
+    // installed data directory. Raw development or lifecycle-test launches
+    // with an empty profile must not create identity files or perform network
+    // work on startup.
+    let data_dir_exists = with_state(|state| {
+        state
+            .data_dir
+            .as_ref()
+            .is_some_and(|data_dir| data_dir.is_dir())
+    })
+    .unwrap_or(false);
+    if !data_dir_exists {
+        return;
+    }
+    spawn_account_action(control, AccountAction::CheckAccount);
+    spawn_update_check_worker(control);
+    spawn_telemetry_upload_worker(control);
+}
+
+fn spawn_account_action(control: HWND, action: AccountAction) {
+    if AUTH_BUSY.swap(true, Ordering::SeqCst) {
+        record_diagnostic(shared::DIAG_EVENT_AUTH_BUSY);
+        return;
+    }
+    let context = with_state(|state| {
+        state
+            .data_dir
+            .clone()
+            .map(|data_dir| (data_dir, state.telemetry.clone()))
+    })
+    .flatten();
+    let Some((data_dir, telemetry)) = context else {
+        AUTH_BUSY.store(false, Ordering::SeqCst);
+        set_status(shared::STATUS_ACCOUNT_FILES_UNAVAILABLE);
+        record_diagnostic(shared::DIAG_EVENT_AUTH_FAILURE);
+        return;
+    };
+    let control_addr = control.0 as isize;
+    let spawn_result = std::thread::Builder::new()
+        .name("hulk-smash-auth".to_owned())
+        .spawn(move || {
+            let api = net::ApiClient::production();
+            let service = auth::AuthService::new(&api, &data_dir);
+            let service = match telemetry {
+                Some(store) => service.with_telemetry(store),
+                None => service,
+            };
+            let outcome = match action {
+                AccountAction::SignIn => service.sign_in(),
+                AccountAction::CheckAccount => service.check_account(),
+                AccountAction::AddTime => service.add_time(),
+                AccountAction::ResetLocalAccount => service.reset_local_account(),
+            };
+            AUTH_BUSY.store(false, Ordering::SeqCst);
+            post_worker_event(control_addr, WorkerEvent::Auth { action, outcome });
+        });
+    if spawn_result.is_err() {
+        AUTH_BUSY.store(false, Ordering::SeqCst);
+        set_status(shared::STATUS_ACCOUNT_FILES_UNAVAILABLE);
+        record_diagnostic_with_detail(
+            shared::DIAG_EVENT_AUTH_FAILURE,
+            "failed to start account worker",
+        );
+    }
+}
+
+fn spawn_update_check_worker(control: HWND) {
+    let telemetry = with_state(|state| state.telemetry.clone()).flatten();
+    let control_addr = control.0 as isize;
+    let spawn_result = std::thread::Builder::new()
+        .name("hulk-smash-update".to_owned())
+        .spawn(move || {
+            let api = net::ApiClient::production();
+            match update::check_for_update(&api, shared::PACKAGE_VERSION, telemetry.as_ref()) {
+                Ok(decision) => {
+                    post_worker_event(control_addr, WorkerEvent::UpdateDecision(decision))
+                }
+                Err(error) => post_worker_event(
+                    control_addr,
+                    WorkerEvent::UpdateCheckFailed(error.to_string()),
+                ),
+            }
+        });
+    if spawn_result.is_err() {
+        record_local_diagnostic_with_detail(
+            shared::DIAG_EVENT_UPDATE_CHECK_FAILED,
+            "failed to start update worker",
+        );
+    }
+}
+
+fn spawn_telemetry_upload_worker(control: HWND) {
+    if TELEMETRY_UPLOAD_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let store = with_state(|state| state.telemetry.clone()).flatten();
+    let Some(store) = store else {
+        TELEMETRY_UPLOAD_BUSY.store(false, Ordering::SeqCst);
+        return;
+    };
+    if matches!(store.pending_count(), Ok(0)) {
+        TELEMETRY_UPLOAD_BUSY.store(false, Ordering::SeqCst);
+        return;
+    }
+    let control_addr = control.0 as isize;
+    let spawn_result = std::thread::Builder::new()
+        .name("hulk-smash-telemetry".to_owned())
+        .spawn(move || {
+            let api = net::ApiClient::production();
+            let result = store.upload_pending(&api);
+            TELEMETRY_UPLOAD_BUSY.store(false, Ordering::SeqCst);
+            match result {
+                Ok(summary) => post_worker_event(
+                    control_addr,
+                    WorkerEvent::TelemetryUploaded {
+                        uploaded: summary.uploaded_events,
+                        remaining: summary.remaining_events,
+                    },
+                ),
+                Err(error) => post_worker_event(
+                    control_addr,
+                    WorkerEvent::TelemetryUploadFailed(error.to_string()),
+                ),
+            }
+        });
+    if spawn_result.is_err() {
+        TELEMETRY_UPLOAD_BUSY.store(false, Ordering::SeqCst);
+        record_local_diagnostic_with_detail(
+            shared::DIAG_EVENT_TELEMETRY_UPLOAD_FAILED,
+            "failed to start telemetry worker",
+        );
+    }
+}
+
 fn show_tray_menu(control: HWND) {
     let menu = match unsafe { CreatePopupMenu() } {
         Ok(menu) => menu,
@@ -788,25 +1177,17 @@ fn show_tray_menu(control: HWND) {
     };
     let items: [(u32, &str, u32); 7] = [
         (shared::MENU_ID_SHOW_HIDE, shared::MENU_SHOW_HIDE_LABEL, 0),
-        (
-            shared::MENU_ID_SIGN_IN,
-            shared::MENU_SIGN_IN_LABEL,
-            MF_DISABLED.0 | MF_GRAYED.0,
-        ),
+        (shared::MENU_ID_SIGN_IN, shared::MENU_SIGN_IN_LABEL, 0),
         (
             shared::MENU_ID_CHECK_ACCOUNT,
             shared::MENU_CHECK_ACCOUNT_LABEL,
-            MF_DISABLED.0 | MF_GRAYED.0,
+            0,
         ),
-        (
-            shared::MENU_ID_ADD_TIME,
-            shared::MENU_ADD_TIME_LABEL,
-            MF_DISABLED.0 | MF_GRAYED.0,
-        ),
+        (shared::MENU_ID_ADD_TIME, shared::MENU_ADD_TIME_LABEL, 0),
         (
             shared::MENU_ID_RESET_LOCAL_ACCOUNT,
             shared::MENU_RESET_LOCAL_ACCOUNT_LABEL,
-            MF_DISABLED.0 | MF_GRAYED.0,
+            0,
         ),
         (
             shared::MENU_ID_DIAGNOSTICS,
@@ -848,31 +1229,47 @@ fn show_tray_menu(control: HWND) {
 }
 
 fn show_diagnostics() {
-    let text = with_state(|state| {
+    let mut text = with_state(|state| {
         if state.diagnostics.is_empty() {
             "No diagnostic events recorded.".to_owned()
         } else {
+            let skip = state.diagnostics.len().saturating_sub(80);
             state
                 .diagnostics
                 .iter()
+                .skip(skip)
                 .cloned()
                 .collect::<Vec<_>>()
                 .join("\r\n")
         }
     })
     .unwrap_or_else(|| "No diagnostic events recorded.".to_owned());
+    if let Some(store) = with_state(|state| state.telemetry.clone()).flatten() {
+        if let Ok(pending) = store.pending_count() {
+            text.push_str(&format!(
+                "\r\n\r\nTelemetry events pending upload: {pending}"
+            ));
+        }
+        if let Ok(events) = store.recent_events(20) {
+            if !events.is_empty() {
+                text.push_str("\r\n\r\nRecent persisted events:\r\n");
+                text.push_str(&events.join("\r\n"));
+            }
+        }
+    }
     show_notice(&text, false);
 }
 
 fn handle_menu_action(control: HWND, command_id: u32) {
     match menu_action(command_id) {
         MenuAction::ToggleOverlay => toggle_overlay(),
-        MenuAction::SignIn
-        | MenuAction::CheckAccount
-        | MenuAction::AddTime
-        | MenuAction::ResetLocalAccount => {
-            // Milestone 5 replaces these disabled account-flow placeholders.
-            set_status(shared::STATUS_ACCOUNT_CHECK_UNAVAILABLE);
+        MenuAction::SignIn => spawn_account_action(control, AccountAction::SignIn),
+        MenuAction::CheckAccount => spawn_account_action(control, AccountAction::CheckAccount),
+        MenuAction::AddTime => spawn_account_action(control, AccountAction::AddTime),
+        MenuAction::ResetLocalAccount => {
+            if confirm_yes_no(shared::MSG_RESET_LOCAL_ACCOUNT_CONFIRM) {
+                spawn_account_action(control, AccountAction::ResetLocalAccount);
+            }
         }
         MenuAction::Diagnostics => show_diagnostics(),
         MenuAction::Quit => request_quit(control),
@@ -922,7 +1319,12 @@ unsafe extern "system" fn control_window_proc(
             handle_menu_action(hwnd, command_id);
             LRESULT(0)
         }
+        shared::WORKER_EVENT_MESSAGE => {
+            drain_worker_events(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER => {
+            drain_worker_events(hwnd);
             if wparam.0 == DIAGNOSTICS_TIMER_ID {
                 if let Some(overlay) =
                     with_state(|state| state.overlay_visible.then_some(state.overlay)).flatten()
