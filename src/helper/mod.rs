@@ -1721,6 +1721,7 @@ mod tests {
         fn run_elevated_msi(
             &mut self,
             _msi_path: &std::path::Path,
+            _quiet: bool,
         ) -> Result<shared::MsiOutcome, String> {
             Ok(shared::MsiOutcome::Succeeded)
         }

@@ -129,7 +129,7 @@ fn install_lockdown_browser(host: &mut dyn SetupHost, quiet: bool) -> Result<(),
         host.notify(NoticeKind::Information, MSG_LDB_INSTALLING);
     }
 
-    let outcome = host.run_elevated_msi(&msi_path);
+    let outcome = host.run_elevated_msi(&msi_path, quiet);
     // Success or failure, the temporary MSI is removed after the attempt. If
     // msiexec timed out and still holds the file, cleanup fails and the temp
     // file remains, matching the documented cleanup rule.
@@ -198,6 +198,7 @@ mod tests {
         write_failures_remaining: BTreeMap<u32, usize>,
         msi_outcomes: VecDeque<Result<MsiOutcome, String>>,
         msi_launches: Vec<(PathBuf, Vec<u8>)>,
+        msi_quiet: Vec<bool>,
         helper_launches: Vec<(PathBuf, PathBuf)>,
         self_delete_calls: Vec<PathBuf>,
         current_exe: PathBuf,
@@ -263,6 +264,7 @@ mod tests {
                 write_failures_remaining: BTreeMap::new(),
                 msi_outcomes: VecDeque::new(),
                 msi_launches: Vec::new(),
+                msi_quiet: Vec::new(),
                 helper_launches: Vec::new(),
                 self_delete_calls: Vec::new(),
                 stop_calls: 0,
@@ -497,10 +499,11 @@ mod tests {
             Ok(())
         }
 
-        fn run_elevated_msi(&mut self, msi_path: &Path) -> Result<MsiOutcome, String> {
+        fn run_elevated_msi(&mut self, msi_path: &Path, quiet: bool) -> Result<MsiOutcome, String> {
             self.events.push("msi".to_owned());
             let bytes = fs::read(msi_path).unwrap_or_default();
             self.msi_launches.push((msi_path.to_path_buf(), bytes));
+            self.msi_quiet.push(quiet);
             self.msi_outcomes
                 .pop_front()
                 .unwrap_or(Ok(MsiOutcome::Succeeded))
@@ -559,6 +562,7 @@ mod tests {
             host.msi_launches,
             vec![(temp_msi.clone(), b"msi-payload".to_vec())]
         );
+        assert_eq!(host.msi_quiet, vec![false]);
         assert!(!temp_msi.exists(), "temporary MSI must be cleaned up");
 
         let desktop = host.desktop_shortcut();
@@ -606,6 +610,7 @@ mod tests {
 
         assert!(host.notices.is_empty());
         assert_eq!(host.msi_launches.len(), 1);
+        assert_eq!(host.msi_quiet, vec![true]);
         assert!(host.installed_helper().is_file());
         assert!(host.installed_loader().is_file());
         assert_eq!(host.shortcuts.len(), 2);

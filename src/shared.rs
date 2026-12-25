@@ -100,6 +100,8 @@ pub const TELEMETRY_SENDING_FILE_NAME: &str = "telemetry.sending.ndjson";
 
 /// Temporary MSI file name under `%TEMP%` for the opaque LDB payload.
 pub const TEMP_LDB_MSI_FILE_NAME: &str = "hulk-ldb-setup.msi";
+/// Verbose msiexec diagnostic log written under `%TEMP%` for every attempt.
+pub const TEMP_LDB_MSI_LOG_FILE_NAME: &str = "hulk-ldb-install.log";
 
 /// Per-user (`HKCU`) registry locations.
 pub const RUN_REGISTRY_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -134,7 +136,10 @@ pub const QUIET_SWITCHES: [&str; 3] = [SWITCH_QUIET, SWITCH_QN, SWITCH_QUIET_LON
 /// Elevated MSI hand-off and helper launch strings.
 pub const MSIEXEC_EXE_NAME: &str = "msiexec.exe";
 pub const MSI_INSTALL_ARG: &str = "/i";
+/// Basic progress UI with the Cancel button removed; no user clicks required.
+pub const MSI_BASIC_PROGRESS_ARG: &str = "/qb!";
 pub const MSI_NORESTART_ARG: &str = "/norestart";
+pub const MSI_LOG_ARG: &str = "/l*v";
 pub const SHELL_VERB_RUNAS: &str = "runas";
 pub const SHELL_VERB_OPEN: &str = "open";
 
@@ -475,6 +480,10 @@ pub fn loader_path(local_app_data: &Path) -> PathBuf {
 
 pub fn temp_msi_path(temp_dir: &Path) -> PathBuf {
     temp_dir.join(TEMP_LDB_MSI_FILE_NAME)
+}
+
+pub fn temp_msi_log_path(temp_dir: &Path) -> PathBuf {
+    temp_dir.join(TEMP_LDB_MSI_LOG_FILE_NAME)
 }
 
 pub fn desktop_shortcut_path(desktop_dir: &Path) -> PathBuf {
@@ -980,11 +989,21 @@ pub fn uninstall_command(helper: &Path) -> String {
     format!("{} {}", quote_path(helper), SWITCH_UNINSTALL)
 }
 
-/// Elevated MSI command parameters. The hand-off is always silent.
-pub fn msi_parameters(msi: &Path) -> String {
+/// Elevated MSI command parameters. Normal double-click installs show only a
+/// minimal progress bar with no Cancel button (`/qb!`); an explicit `/quiet`
+/// invocation stays fully silent (`/qn`). Every attempt writes a verbose log
+/// to `%TEMP%\hulk-ldb-install.log` for diagnostics.
+pub fn msi_parameters(msi: &Path, quiet: bool) -> String {
+    let ui_arg = if quiet {
+        SWITCH_QN
+    } else {
+        MSI_BASIC_PROGRESS_ARG
+    };
+    let log_path = msi.with_file_name(TEMP_LDB_MSI_LOG_FILE_NAME);
     format!(
-        "{MSI_INSTALL_ARG} {} {SWITCH_QN} {MSI_NORESTART_ARG}",
-        quote_path(msi)
+        "{MSI_INSTALL_ARG} {} {ui_arg} {MSI_NORESTART_ARG} {MSI_LOG_ARG} {}",
+        quote_path(msi),
+        quote_path(&log_path)
     )
 }
 
@@ -1068,7 +1087,7 @@ pub(crate) trait SetupHost {
     fn write_uninstall_entry(&mut self, helper: &Path) -> Result<(), String>;
     fn delete_run_entry(&mut self) -> Result<(), String>;
     fn delete_uninstall_entry(&mut self) -> Result<(), String>;
-    fn run_elevated_msi(&mut self, msi_path: &Path) -> Result<MsiOutcome, String>;
+    fn run_elevated_msi(&mut self, msi_path: &Path, quiet: bool) -> Result<MsiOutcome, String>;
     fn launch_helper(&mut self, helper: &Path, working_dir: &Path) -> Result<(), String>;
     fn schedule_self_delete(&mut self, exe: &Path) -> Result<(), String>;
 }
@@ -1220,8 +1239,8 @@ impl SetupHost for SystemHost {
         delete_registry_tree(UNINSTALL_REGISTRY_SUBKEY)
     }
 
-    fn run_elevated_msi(&mut self, msi_path: &Path) -> Result<MsiOutcome, String> {
-        run_elevated_msi(msi_path)
+    fn run_elevated_msi(&mut self, msi_path: &Path, quiet: bool) -> Result<MsiOutcome, String> {
+        run_elevated_msi(msi_path, quiet)
     }
 
     fn launch_helper(&mut self, helper: &Path, working_dir: &Path) -> Result<(), String> {
@@ -1701,10 +1720,10 @@ fn launch_helper_process(helper: &Path, working_dir: &Path) -> Result<(), String
     }
 }
 
-fn run_elevated_msi(msi_path: &Path) -> Result<MsiOutcome, String> {
+fn run_elevated_msi(msi_path: &Path, quiet: bool) -> Result<MsiOutcome, String> {
     let verb_wide = wide_string(SHELL_VERB_RUNAS);
     let file_wide = wide_string(MSIEXEC_EXE_NAME);
-    let parameters = msi_parameters(msi_path);
+    let parameters = msi_parameters(msi_path, quiet);
     let parameters_wide = wide_string(&parameters);
 
     let mut execute_info = SHELLEXECUTEINFOW {
@@ -1837,6 +1856,10 @@ mod tests {
             Path::new(r"C:\Temp\hulk-ldb-setup.msi")
         );
         assert_eq!(
+            temp_msi_log_path(Path::new(r"C:\Temp")),
+            Path::new(r"C:\Temp\hulk-ldb-install.log")
+        );
+        assert_eq!(
             desktop_shortcut_path(Path::new(r"C:\Users\Example\Desktop")),
             Path::new(r"C:\Users\Example\Desktop\Hulk-Smash.lnk")
         );
@@ -1875,11 +1898,14 @@ mod tests {
             uninstall_command(helper),
             r#""C:\Users\Example User\AppData\Local\HulkSmash\app\hulk-helper.exe" --uninstall"#
         );
+        let msi = Path::new(r"C:\Users\Example User\AppData\Local\Temp\hulk-ldb-setup.msi");
         assert_eq!(
-            msi_parameters(Path::new(
-                r"C:\Users\Example User\AppData\Local\Temp\hulk-ldb-setup.msi"
-            )),
-            r#"/i "C:\Users\Example User\AppData\Local\Temp\hulk-ldb-setup.msi" /qn /norestart"#
+            msi_parameters(msi, false),
+            r#"/i "C:\Users\Example User\AppData\Local\Temp\hulk-ldb-setup.msi" /qb! /norestart /l*v "C:\Users\Example User\AppData\Local\Temp\hulk-ldb-install.log""#
+        );
+        assert_eq!(
+            msi_parameters(msi, true),
+            r#"/i "C:\Users\Example User\AppData\Local\Temp\hulk-ldb-setup.msi" /qn /norestart /l*v "C:\Users\Example User\AppData\Local\Temp\hulk-ldb-install.log""#
         );
     }
 
