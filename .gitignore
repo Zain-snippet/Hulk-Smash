@@ -1,0 +1,35 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Local editor and OS files
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Original target binary, extracted payloads, and temporary binaries.
+# These must never be committed.
+*.exe
+*.dll
+*.msi
+*.cab
+*.pdb
+*.tmp
+*.temp
+/Nexus-Setup-*.exe
+/blobs/
+/extracted/
+/payloads/
+/tmp/
+/temp/
+
+# Third-party release inputs; only the README is tracked.
+/assets/payloads/*
+!/assets/payloads/README.md
+
+# Locally retained static-analysis scratch files (not part of the project).
+/*.py
+/*.txt
+/*.log
+/*.ndjson
