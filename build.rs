@@ -33,11 +33,9 @@ fn main() -> BuildResult<()> {
     let file_version = windows_file_version(&package_version)?;
     let dotted_version = dotted_version(file_version);
 
-    let manifest_dir = PathBuf::from(
-        env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR is not set")?,
-    );
-    let out_dir =
-        PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set by Cargo")?);
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("CARGO_MANIFEST_DIR is not set")?);
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is not set by Cargo")?);
 
     let rendered_setup_manifest = render_manifest(
         &manifest_dir.join("assets/setup.manifest"),
@@ -134,8 +132,8 @@ fn suppress_mingw_default_manifest(out_dir: &Path) -> BuildResult<()> {
         return Ok(());
     }
 
-    let gcc = env::var_os("RUSTC_LINKER")
-        .unwrap_or_else(|| OsString::from("x86_64-w64-mingw32-gcc"));
+    let gcc =
+        env::var_os("RUSTC_LINKER").unwrap_or_else(|| OsString::from("x86_64-w64-mingw32-gcc"));
     let output = Command::new(&gcc)
         .arg("-dumpspecs")
         .output()
@@ -155,8 +153,12 @@ fn suppress_mingw_default_manifest(out_dir: &Path) -> BuildResult<()> {
         .into());
     }
 
-    let specs = String::from_utf8(output.stdout)
-        .map_err(|error| format!("{} -dumpspecs returned non-UTF-8 output: {error}", Path::new(&gcc).display()))?;
+    let specs = String::from_utf8(output.stdout).map_err(|error| {
+        format!(
+            "{} -dumpspecs returned non-UTF-8 output: {error}",
+            Path::new(&gcc).display()
+        )
+    })?;
     const DEFAULT_MANIFEST_SPEC: &str = "%{!shared:%:if-exists(default-manifest.o%s)}";
     if !specs.contains(DEFAULT_MANIFEST_SPEC) {
         return Ok(());
@@ -164,10 +166,7 @@ fn suppress_mingw_default_manifest(out_dir: &Path) -> BuildResult<()> {
 
     let specs_path = out_dir.join("mingw-no-default-manifest.specs");
     fs::write(&specs_path, specs.replacen(DEFAULT_MANIFEST_SPEC, "", 1))?;
-    let link_arg = format!(
-        "-specs={}",
-        specs_path.to_string_lossy().replace('\\', "/")
-    );
+    let link_arg = format!("-specs={}", specs_path.to_string_lossy().replace('\\', "/"));
     for binary in ["hulk-helper", "hulk-setup"] {
         println!("cargo:rustc-link-arg-bin={binary}={link_arg}");
     }
@@ -206,7 +205,10 @@ fn windows_file_version(package_version: &str) -> BuildResult<[u16; 4]> {
 }
 
 fn dotted_version(version: [u16; 4]) -> String {
-    format!("{}.{}.{}.{}", version[0], version[1], version[2], version[3])
+    format!(
+        "{}.{}.{}.{}",
+        version[0], version[1], version[2], version[3]
+    )
 }
 
 fn render_manifest(template: &Path, version: &str, output: &Path) -> BuildResult<PathBuf> {
@@ -241,7 +243,11 @@ fn optional_payload(variable: &str, manifest_dir: &Path) -> BuildResult<Option<P
     let path = std::path::absolute(&candidate)
         .map_err(|error| format!("invalid {variable} path {}: {error}", candidate.display()))?;
     if !path.is_file() {
-        return Err(format!("{variable} does not name an existing file: {}", path.display()).into());
+        return Err(format!(
+            "{variable} does not name an existing file: {}",
+            path.display()
+        )
+        .into());
     }
     Ok(Some(path))
 }
