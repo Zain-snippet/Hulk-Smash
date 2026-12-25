@@ -4,6 +4,6 @@
 // supplied, and otherwise confirms RCDATA 101 was embedded.
 include!(concat!(env!("OUT_DIR"), "/setup_payload.rs"));
 
-fn main() {
-    hulk_smash::setup::run();
+fn main() -> std::process::ExitCode {
+    hulk_smash::setup::run()
 }

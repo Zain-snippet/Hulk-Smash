@@ -1,8 +1,53 @@
-//! Central Hulk-Smash configuration and constants.
+//! Central Hulk-Smash configuration, Windows host boundary, and shared
+//! uninstall routine.
 //!
 //! Every Hulk-Smash-specific runtime name, path component, registry location,
-//! resource ID, switch, hotkey, and backend endpoint lives here. Other modules
-//! import these constants instead of repeating literals.
+//! resource ID, switch, hotkey, and backend endpoint lives here. Setup and the
+//! helper both go through the same stop/uninstall implementation.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
+use std::mem::size_of;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::slice;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+    ERROR_SUCCESS_REBOOT_INITIATED, ERROR_SUCCESS_REBOOT_REQUIRED, HANDLE, HWND, LPARAM, WPARAM,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::LibraryLoader::{
+    FindResourceW, LoadResource, LockResource, SizeofResource,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
+    ShellExecuteW, ShellLink,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetWindowThreadProcessId, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
+    PostMessageW, SW_SHOWNORMAL,
+};
+use windows::core::{GUID, Interface, PCWSTR};
 
 /// Product and display name owned by Hulk-Smash.
 pub const PRODUCT_NAME: &str = "Hulk-Smash";
@@ -37,9 +82,17 @@ pub const RUN_REGISTRY_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersio
 pub const RUN_VALUE_NAME: &str = "HulkSmashHelper";
 pub const UNINSTALL_REGISTRY_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\HulkSmash";
+pub const UNINSTALL_VALUE_DISPLAY_NAME: &str = "DisplayName";
+pub const UNINSTALL_VALUE_DISPLAY_VERSION: &str = "DisplayVersion";
+pub const UNINSTALL_VALUE_UNINSTALL_STRING: &str = "UninstallString";
 
 /// Desktop and Start Menu shortcut file name.
 pub const SHORTCUT_FILE_NAME: &str = "Hulk-Smash.lnk";
+
+/// Legacy all-users Start Menu copy removed during uninstall. Hulk-Smash only
+/// creates per-user shortcuts, but uninstall still cleans this fixed location.
+pub const LEGACY_ALL_USERS_SHORTCUT_PATH: &str =
+    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Hulk-Smash.lnk";
 
 /// Resource identifiers in `hulk-setup.exe`.
 pub const RESOURCE_TYPE_RCDATA: u32 = 10;
@@ -65,8 +118,19 @@ pub const SHELL_VERB_OPEN: &str = "open";
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = r"Local\HulkSmash.single";
 pub const CONTROL_WINDOW_CLASS: &str = "HulkSmashWnd";
 pub const CONTROL_MESSAGE_NAME: &str = "HulkSmashMsg";
+/// Control-window message and `wParam` used to ask a running helper to exit.
+pub const CONTROL_STOP_MESSAGE: u32 = 0x8001;
+pub const CONTROL_STOP_WPARAM: usize = 2;
 
-/// Hotkey labels documented by Hulk-Smash.
+/// Bounded wait and retry values verified from the installer workflow.
+pub const STAGE_ATTEMPTS: u32 = 10;
+pub const STAGE_RETRY_DELAY_MS: u64 = 200;
+pub const CONTROL_SIGNAL_WAIT_MS: u64 = 400;
+pub const HELPER_TERMINATE_WAIT_MS: u64 = 3_000;
+pub const MSI_WAIT_TIMEOUT_MS: u32 = 10 * 60 * 1_000;
+pub const PAYLOAD_COPY_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Win32 hotkey labels documented by Hulk-Smash.
 pub const HOTKEY_SHOW_HIDE_LABEL: &str = "Ctrl+Alt+L";
 pub const HOTKEY_CTRL_SHIFT_B_LABEL: &str = "Ctrl+Shift+B";
 pub const HOTKEY_QUIT_LABEL: &str = "Ctrl+Alt+Q";
@@ -110,6 +174,1033 @@ pub const API_APP_CHALLENGE_PATH: &str = "/api/app/challenge";
 pub const API_DEVICE_SESSIONS_START_PATH: &str = "/api/device-sessions/start";
 pub const API_DEVICE_SESSIONS_POLL_PATH: &str = "/api/device-sessions/poll";
 pub const API_APP_VALIDATE_SESSION_PATH: &str = "/api/app/validate-session";
-pub const API_APP_CHECKOUT_LINK_PATH: &str = "/api/app/checkout-link";
+pub const API_APP_CHECKOUT_LINK_PATH: &str = "/api/checkout-link";
 pub const API_TELEMETRY_PATH: &str = "/api/telemetry";
 pub const UPDATE_MANIFEST_PLATFORM: &str = "windows";
+
+/// Quiet-aware setup and uninstall notices. Dialogs are never shown in quiet
+/// mode; the exit code still reports success or failure.
+pub const MSG_LOCALAPPDATA_UNAVAILABLE: &str = "LOCALAPPDATA is not available.";
+pub const MSG_INSTALL_FOLDER_FAILED: &str = "Could not create the install folder.";
+pub const MSG_HELPER_PAYLOAD_MISSING: &str =
+    "This Hulk-Smash setup package is missing its embedded helper and cannot continue.";
+pub const MSG_STAGE_FILES_FAILED: &str =
+    "Could not write Hulk-Smash files. Close Hulk-Smash from the system tray and retry.";
+pub const MSG_LDB_INSTALLING: &str = "LockDown Browser is not installed yet. Installing it now (Windows will ask for administrator approval).";
+pub const MSG_LDB_MSI_MISSING: &str = "LockDown Browser is not installed, and this Hulk-Smash setup package does not include the LockDown Browser installer. Install LockDown Browser separately, or use a setup package built with LDB_MSI, then run setup again.";
+pub const MSG_LDB_MSI_STAGE_FAILED: &str = "Could not write the LockDown Browser installer to the temporary folder. Check free disk space and try again.";
+pub const MSG_LDB_MSI_FAILED_PREFIX: &str = "LockDown Browser installation failed";
+pub const MSG_LDB_MSI_FAILED_ADVICE: &str = "Hulk-Smash setup stopped before creating shortcuts or starting the helper. Install LockDown Browser, then run Hulk-Smash setup again.";
+pub const MSG_LDB_MSI_TIMED_OUT: &str = "LockDown Browser installation did not finish within 10 minutes. Hulk-Smash setup stopped before creating shortcuts or starting the helper. Install LockDown Browser, then run Hulk-Smash setup again.";
+pub const MSG_LDB_MSI_LAUNCH_FAILED: &str = "Could not start the LockDown Browser installer.";
+pub const MSG_SHORTCUT_FAILED: &str =
+    "Could not create Hulk-Smash shortcuts. Close Hulk-Smash from the system tray and retry.";
+pub const MSG_REGISTRATION_FAILED: &str =
+    "Could not register Hulk-Smash for this user. Close Hulk-Smash from the system tray and retry.";
+pub const MSG_LAUNCH_FAILED: &str = "Hulk-Smash was installed, but the helper could not be started. Start Hulk-Smash from the Desktop shortcut or run hulk-helper.exe from the install folder.";
+pub const MSG_INSTALL_SUCCESS: &str = "Hulk-Smash has been installed.";
+pub const MSG_UNINSTALL_SUCCESS: &str = "Hulk-Smash has been uninstalled.";
+pub const MSG_UNINSTALL_FAILED: &str = "Could not uninstall Hulk-Smash.";
+
+/// Hulk-Smash install locations derived from `%LOCALAPPDATA%`.
+pub fn install_root(local_app_data: &Path) -> PathBuf {
+    local_app_data.join(INSTALL_ROOT_DIR_NAME)
+}
+
+pub fn app_dir(local_app_data: &Path) -> PathBuf {
+    install_root(local_app_data).join(APP_DIR_NAME)
+}
+
+pub fn data_dir(local_app_data: &Path) -> PathBuf {
+    install_root(local_app_data).join(DATA_DIR_NAME)
+}
+
+pub fn helper_path(local_app_data: &Path) -> PathBuf {
+    app_dir(local_app_data).join(HELPER_EXE_NAME)
+}
+
+pub fn loader_path(local_app_data: &Path) -> PathBuf {
+    app_dir(local_app_data).join(WEBVIEW2_LOADER_FILE_NAME)
+}
+
+pub fn temp_msi_path(temp_dir: &Path) -> PathBuf {
+    temp_dir.join(TEMP_LDB_MSI_FILE_NAME)
+}
+
+pub fn desktop_shortcut_path(desktop_dir: &Path) -> PathBuf {
+    desktop_dir.join(SHORTCUT_FILE_NAME)
+}
+
+pub fn start_menu_shortcut_path(programs_dir: &Path) -> PathBuf {
+    programs_dir.join(SHORTCUT_FILE_NAME)
+}
+
+/// Quote a path for a Windows command line.
+pub fn quote_path(path: &Path) -> String {
+    format!("\"{}\"", path.display())
+}
+
+/// Value written to the per-user Run key: the installed helper path.
+pub fn run_entry_value(helper: &Path) -> String {
+    helper.to_string_lossy().into_owned()
+}
+
+/// Value written to the Uninstall key: `"<helper>" --uninstall`.
+pub fn uninstall_command(helper: &Path) -> String {
+    format!("{} {}", quote_path(helper), SWITCH_UNINSTALL)
+}
+
+/// Elevated MSI command parameters. The hand-off is always silent.
+pub fn msi_parameters(msi: &Path) -> String {
+    format!(
+        "{MSI_INSTALL_ARG} {} {SWITCH_QN} {MSI_NORESTART_ARG}",
+        quote_path(msi)
+    )
+}
+
+/// True when the command line requests quiet mode (`/quiet`, `/qn`, or
+/// `--quiet`).
+pub(crate) fn quiet_requested(args: &[OsString]) -> bool {
+    args.iter().any(|arg| {
+        QUIET_SWITCHES
+            .iter()
+            .any(|switch| switch_matches(arg, switch))
+    })
+}
+
+/// True when the command line contains `--uninstall`.
+pub(crate) fn uninstall_requested(args: &[OsString]) -> bool {
+    args.iter().any(|arg| switch_matches(arg, SWITCH_UNINSTALL))
+}
+
+fn switch_matches(arg: &OsStr, expected: &str) -> bool {
+    arg.to_str()
+        .is_some_and(|text| text.eq_ignore_ascii_case(expected))
+}
+
+pub(crate) fn exit_code(success: bool) -> ExitCode {
+    if success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Result of the elevated MSI hand-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MsiOutcome {
+    Succeeded,
+    Failed(u32),
+    TimedOut,
+}
+
+/// Windows success codes returned by `msiexec`: success, success with reboot
+/// required, and success with reboot initiated. The installer always passes
+/// `/norestart`, so reboot-required is reported as a successful installation.
+pub(crate) fn msi_exit_succeeded(exit_code: u32) -> bool {
+    exit_code == ERROR_SUCCESS.0
+        || exit_code == ERROR_SUCCESS_REBOOT_REQUIRED.0
+        || exit_code == ERROR_SUCCESS_REBOOT_INITIATED.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    Information,
+    Error,
+}
+
+/// Platform boundary used by setup and the shared uninstall flow. Production
+/// uses [`SystemHost`]; unit tests substitute a temporary-profile fake so the
+/// flows can be exercised without touching the real profile, registry, desktop,
+/// or executing any MSI.
+pub(crate) trait SetupHost {
+    fn notify(&mut self, kind: NoticeKind, message: &str);
+    fn local_app_data(&mut self) -> Result<PathBuf, String>;
+    fn desktop_shortcut_path(&mut self) -> Result<PathBuf, String>;
+    fn start_menu_shortcut_path(&mut self) -> Result<PathBuf, String>;
+    fn legacy_all_users_shortcut_path(&self) -> PathBuf;
+    fn lockdown_browser_paths(&self) -> Vec<PathBuf>;
+    fn temp_dir(&self) -> PathBuf;
+    fn sleep(&mut self, duration: Duration);
+    fn current_exe(&self) -> Result<PathBuf, String>;
+    fn resource_exists(&self, resource_id: u32) -> bool;
+    fn write_resource(&mut self, resource_id: u32, destination: &Path) -> Result<(), String>;
+    fn stop_running_helper(&mut self);
+    fn create_shortcut(
+        &mut self,
+        shortcut: &Path,
+        target: &Path,
+        working_dir: &Path,
+        description: &str,
+    ) -> Result<(), String>;
+    fn delete_shortcut(&mut self, shortcut: &Path) -> Result<(), String>;
+    fn write_run_entry(&mut self, helper: &Path) -> Result<(), String>;
+    fn write_uninstall_entry(&mut self, helper: &Path) -> Result<(), String>;
+    fn delete_run_entry(&mut self) -> Result<(), String>;
+    fn delete_uninstall_entry(&mut self) -> Result<(), String>;
+    fn run_elevated_msi(&mut self, msi_path: &Path) -> Result<MsiOutcome, String>;
+    fn launch_helper(&mut self, helper: &Path, working_dir: &Path) -> Result<(), String>;
+    fn schedule_self_delete(&mut self, exe: &Path) -> Result<(), String>;
+}
+
+/// Native Windows implementation of [`SetupHost`].
+pub(crate) struct SystemHost;
+
+impl SetupHost for SystemHost {
+    fn notify(&mut self, kind: NoticeKind, message: &str) {
+        let text = wide_string(message);
+        let caption = wide_string(PRODUCT_NAME);
+        let icon = match kind {
+            NoticeKind::Information => MB_ICONINFORMATION,
+            NoticeKind::Error => MB_ICONERROR,
+        };
+        unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                PCWSTR(caption.as_ptr()),
+                MB_OK | icon,
+            );
+        }
+    }
+
+    fn local_app_data(&mut self) -> Result<PathBuf, String> {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| "LOCALAPPDATA is not set".to_owned())
+    }
+
+    fn desktop_shortcut_path(&mut self) -> Result<PathBuf, String> {
+        known_folder_path(&FOLDERID_Desktop).map(|dir| desktop_shortcut_path(&dir))
+    }
+
+    fn start_menu_shortcut_path(&mut self) -> Result<PathBuf, String> {
+        known_folder_path(&FOLDERID_Programs).map(|dir| start_menu_shortcut_path(&dir))
+    }
+
+    fn legacy_all_users_shortcut_path(&self) -> PathBuf {
+        PathBuf::from(LEGACY_ALL_USERS_SHORTCUT_PATH)
+    }
+
+    fn lockdown_browser_paths(&self) -> Vec<PathBuf> {
+        LOCKDOWN_BROWSER_EXE_PATHS
+            .iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    fn temp_dir(&self) -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        thread::sleep(duration);
+    }
+
+    fn current_exe(&self) -> Result<PathBuf, String> {
+        std::env::current_exe().map_err(|error| format!("current executable path failed: {error}"))
+    }
+
+    fn resource_exists(&self, resource_id: u32) -> bool {
+        embedded_resource(resource_id).is_some()
+    }
+
+    fn write_resource(&mut self, resource_id: u32, destination: &Path) -> Result<(), String> {
+        let handle = embedded_resource(resource_id)
+            .ok_or_else(|| format!("embedded RCDATA {resource_id} is missing"))?;
+        unsafe {
+            let size = SizeofResource(None, handle) as usize;
+            let loaded = LoadResource(None, handle)
+                .map_err(|error| format!("LoadResource({resource_id}) failed: {error}"))?;
+            let pointer = LockResource(loaded);
+            if pointer.is_null() && size != 0 {
+                return Err(format!("LockResource({resource_id}) returned null"));
+            }
+            let data: &[u8] = if size == 0 {
+                &[]
+            } else {
+                slice::from_raw_parts(pointer.cast::<u8>(), size)
+            };
+
+            // Stream in bounded chunks; the MSI payload is never copied into a
+            // second in-memory buffer.
+            let mut file = File::create(destination)
+                .map_err(|error| format!("creating {} failed: {error}", destination.display()))?;
+            for chunk in data.chunks(PAYLOAD_COPY_CHUNK_SIZE) {
+                file.write_all(chunk).map_err(|error| {
+                    format!("writing {} failed: {error}", destination.display())
+                })?;
+            }
+            file.flush()
+                .map_err(|error| format!("flushing {} failed: {error}", destination.display()))?;
+        }
+        Ok(())
+    }
+
+    fn stop_running_helper(&mut self) {
+        stop_running_helper_processes();
+    }
+
+    fn create_shortcut(
+        &mut self,
+        shortcut: &Path,
+        target: &Path,
+        working_dir: &Path,
+        description: &str,
+    ) -> Result<(), String> {
+        create_shell_link(shortcut, target, working_dir, description)
+    }
+
+    fn delete_shortcut(&mut self, shortcut: &Path) -> Result<(), String> {
+        delete_file_if_present(shortcut)
+    }
+
+    fn write_run_entry(&mut self, helper: &Path) -> Result<(), String> {
+        set_registry_string(
+            RUN_REGISTRY_SUBKEY,
+            RUN_VALUE_NAME,
+            &run_entry_value(helper),
+        )
+    }
+
+    fn write_uninstall_entry(&mut self, helper: &Path) -> Result<(), String> {
+        set_registry_string(
+            UNINSTALL_REGISTRY_SUBKEY,
+            UNINSTALL_VALUE_DISPLAY_NAME,
+            PRODUCT_NAME,
+        )?;
+        set_registry_string(
+            UNINSTALL_REGISTRY_SUBKEY,
+            UNINSTALL_VALUE_DISPLAY_VERSION,
+            PACKAGE_VERSION,
+        )?;
+        set_registry_string(
+            UNINSTALL_REGISTRY_SUBKEY,
+            UNINSTALL_VALUE_UNINSTALL_STRING,
+            &uninstall_command(helper),
+        )
+    }
+
+    fn delete_run_entry(&mut self) -> Result<(), String> {
+        delete_registry_value(RUN_REGISTRY_SUBKEY, RUN_VALUE_NAME)
+    }
+
+    fn delete_uninstall_entry(&mut self) -> Result<(), String> {
+        delete_registry_tree(UNINSTALL_REGISTRY_SUBKEY)
+    }
+
+    fn run_elevated_msi(&mut self, msi_path: &Path) -> Result<MsiOutcome, String> {
+        run_elevated_msi(msi_path)
+    }
+
+    fn launch_helper(&mut self, helper: &Path, working_dir: &Path) -> Result<(), String> {
+        launch_helper_process(helper, working_dir)
+    }
+
+    fn schedule_self_delete(&mut self, exe: &Path) -> Result<(), String> {
+        schedule_self_delete_command(exe)
+    }
+}
+
+/// Shared uninstall flow used by setup and by `hulk-helper.exe --uninstall`.
+/// Returns true when cleanup succeeded and any deferred self-deletion command
+/// was started. Dialogs are shown only when not quiet.
+pub(crate) fn run_uninstall(quiet: bool, host: &mut dyn SetupHost) -> bool {
+    let success = uninstall_cleanup(host);
+    if !quiet {
+        if success {
+            host.notify(NoticeKind::Information, MSG_UNINSTALL_SUCCESS);
+        } else {
+            host.notify(NoticeKind::Error, MSG_UNINSTALL_FAILED);
+        }
+    }
+    success
+}
+
+fn uninstall_cleanup(host: &mut dyn SetupHost) -> bool {
+    let mut success = true;
+
+    host.stop_running_helper();
+
+    if host.delete_run_entry().is_err() {
+        success = false;
+    }
+
+    for shortcut in [
+        host.desktop_shortcut_path(),
+        host.start_menu_shortcut_path(),
+    ] {
+        match shortcut {
+            Ok(path) => {
+                if host.delete_shortcut(&path).is_err() {
+                    success = false;
+                }
+            }
+            Err(_) => success = false,
+        }
+    }
+    let legacy = host.legacy_all_users_shortcut_path();
+    if host.delete_shortcut(&legacy).is_err() {
+        success = false;
+    }
+
+    let local_app_data = match host.local_app_data() {
+        Ok(path) => Some(path),
+        Err(_) => {
+            success = false;
+            None
+        }
+    };
+    let current_exe = host.current_exe().ok();
+    let mut self_delete = None;
+
+    if let Some(local_app_data) = &local_app_data {
+        let app = app_dir(local_app_data);
+        let data = data_dir(local_app_data);
+
+        if let Some(exe) = current_exe.as_deref() {
+            if exe.parent().is_some_and(|parent| paths_equal(parent, &app)) {
+                self_delete = Some(exe.to_path_buf());
+            }
+        }
+
+        if !remove_direct_files(&app, self_delete.as_deref()) {
+            success = false;
+        }
+        if !remove_direct_files(&data, None) {
+            success = false;
+        }
+    }
+
+    if host.delete_uninstall_entry().is_err() {
+        success = false;
+    }
+
+    if let Some(local_app_data) = &local_app_data {
+        let root = install_root(local_app_data);
+        let app = app_dir(local_app_data);
+        let data = data_dir(local_app_data);
+        // Removal is best-effort: non-empty directories are retained, including
+        // `app` while a self-deleting helper is still running.
+        for directory in [&app, &data, &root] {
+            if !remove_directory_if_empty(directory) {
+                success = false;
+            }
+        }
+    }
+
+    if let Some(exe) = self_delete {
+        if host.schedule_self_delete(&exe).is_err() {
+            success = false;
+        }
+    }
+
+    success
+}
+
+fn remove_direct_files(directory: &Path, skip: Option<&Path>) -> bool {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+
+    let mut success = true;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                success = false;
+                continue;
+            }
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(_) => {
+                success = false;
+                continue;
+            }
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if skip.is_some_and(|skipped| paths_equal(&path, skipped)) {
+            continue;
+        }
+        if let Err(error) = fs::remove_file(&path) {
+            if error.kind() != ErrorKind::NotFound {
+                success = false;
+            }
+        }
+    }
+    success
+}
+
+fn remove_directory_if_empty(directory: &Path) -> bool {
+    const ERROR_DIRECTORY_NOT_EMPTY: i32 = 145;
+
+    match fs::remove_dir(directory) {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => true,
+        Err(error)
+            if error.kind() == ErrorKind::DirectoryNotEmpty
+                || error.raw_os_error() == Some(ERROR_DIRECTORY_NOT_EMPTY) =>
+        {
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn paths_equal(left: &Path, right: &Path) -> bool {
+    path_key(left) == path_key(right)
+}
+
+fn path_key(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut text = canonical.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        text = stripped.to_owned();
+    }
+    text.to_lowercase()
+}
+
+fn delete_file_if_present(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("failed to delete {}: {error}", path.display())),
+    }
+}
+
+fn embedded_resource(resource_id: u32) -> Option<windows::Win32::Foundation::HRSRC> {
+    let name = PCWSTR::from_raw(resource_id as usize as *const u16);
+    let resource_type = PCWSTR::from_raw(RESOURCE_TYPE_RCDATA as usize as *const u16);
+    let handle = unsafe { FindResourceW(None, name, resource_type) };
+    (!handle.is_invalid()).then_some(handle)
+}
+
+fn wide_string(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn known_folder_path(folder: &GUID) -> Result<PathBuf, String> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None)
+            .map_err(|error| format!("SHGetKnownFolderPath failed: {error}"))?;
+        let converted = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        converted
+            .map(PathBuf::from)
+            .map_err(|error| format!("known folder path is not valid Unicode: {error}"))
+    }
+}
+
+struct ComGuard;
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn create_shell_link(
+    shortcut: &Path,
+    target: &Path,
+    working_dir: &Path,
+    description: &str,
+) -> Result<(), String> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    if hr.is_err() {
+        return Err(format!("CoInitializeEx failed: {hr:?}"));
+    }
+    let _guard = ComGuard;
+
+    let shortcut_text = shortcut.to_string_lossy();
+    let target_text = target.to_string_lossy();
+    let working_dir_text = working_dir.to_string_lossy();
+    let shortcut_wide = wide_string(&shortcut_text);
+    let target_wide = wide_string(&target_text);
+    let working_dir_wide = wide_string(&working_dir_text);
+    let description_wide = wide_string(description);
+
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance::<_, IShellLinkW>(
+            &ShellLink,
+            None::<&windows::core::IUnknown>,
+            CLSCTX_INPROC_SERVER,
+        )
+        .map_err(|error| format!("CoCreateInstance(ShellLink) failed: {error}"))?;
+
+        link.SetPath(PCWSTR(target_wide.as_ptr()))
+            .map_err(|error| format!("IShellLinkW::SetPath failed: {error}"))?;
+        link.SetWorkingDirectory(PCWSTR(working_dir_wide.as_ptr()))
+            .map_err(|error| format!("IShellLinkW::SetWorkingDirectory failed: {error}"))?;
+        link.SetDescription(PCWSTR(description_wide.as_ptr()))
+            .map_err(|error| format!("IShellLinkW::SetDescription failed: {error}"))?;
+
+        let persist: IPersistFile = link
+            .cast()
+            .map_err(|error| format!("QueryInterface(IPersistFile) failed: {error}"))?;
+        persist
+            .Save(PCWSTR(shortcut_wide.as_ptr()), true)
+            .map_err(|error| format!("IPersistFile::Save failed: {error}"))?;
+    }
+    Ok(())
+}
+
+fn set_registry_string(subkey: &str, value_name: &str, value: &str) -> Result<(), String> {
+    let subkey_wide = wide_string(subkey);
+    let value_name_wide = wide_string(value_name);
+    let value_wide = wide_string(value);
+
+    unsafe {
+        let mut key = HKEY(std::ptr::null_mut());
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_wide.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut key,
+            None,
+        );
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "RegCreateKeyExW({subkey}) failed with Windows error {}",
+                status.0
+            ));
+        }
+
+        let bytes = slice::from_raw_parts(value_wide.as_ptr().cast::<u8>(), value_wide.len() * 2);
+        let status = RegSetValueExW(
+            key,
+            PCWSTR(value_name_wide.as_ptr()),
+            None,
+            REG_SZ,
+            Some(bytes),
+        );
+        let _ = RegCloseKey(key);
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "RegSetValueExW({subkey}\\{value_name}) failed with Windows error {}",
+                status.0
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn delete_registry_value(subkey: &str, value_name: &str) -> Result<(), String> {
+    let subkey_wide = wide_string(subkey);
+    let value_name_wide = wide_string(value_name);
+
+    unsafe {
+        let mut key = HKEY(std::ptr::null_mut());
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_wide.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut key,
+        );
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "RegOpenKeyExW({subkey}) failed with Windows error {}",
+                status.0
+            ));
+        }
+
+        let status = RegDeleteValueW(key, PCWSTR(value_name_wide.as_ptr()));
+        let _ = RegCloseKey(key);
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            return Err(format!(
+                "RegDeleteValueW({subkey}\\{value_name}) failed with Windows error {}",
+                status.0
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn delete_registry_tree(subkey: &str) -> Result<(), String> {
+    let subkey_wide = wide_string(subkey);
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey_wide.as_ptr())) };
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(format!(
+            "RegDeleteTreeW({subkey}) failed with Windows error {}",
+            status.0
+        ))
+    }
+}
+
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    fn new(handle: HANDLE) -> Option<Self> {
+        if handle.is_invalid() {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn stop_running_helper_processes() {
+    let current_pid = unsafe { GetCurrentProcessId() };
+
+    // First ask the running helper's control window to exit gracefully.
+    let class_wide = wide_string(CONTROL_WINDOW_CLASS);
+    unsafe {
+        if let Ok(window) = FindWindowW(PCWSTR(class_wide.as_ptr()), PCWSTR::null()) {
+            if !window.is_invalid() {
+                let mut window_pid = 0_u32;
+                GetWindowThreadProcessId(window, Some(&mut window_pid));
+                if window_pid != current_pid {
+                    let _ = PostMessageW(
+                        Some(window),
+                        CONTROL_STOP_MESSAGE,
+                        WPARAM(CONTROL_STOP_WPARAM),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+    thread::sleep(Duration::from_millis(CONTROL_SIGNAL_WAIT_MS));
+
+    // Then terminate any matching helper processes that are still running.
+    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(handle) => match OwnedHandle::new(handle) {
+            Some(handle) => handle,
+            None => return,
+        },
+        Err(_) => return,
+    };
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut processes = Vec::new();
+    unsafe {
+        if Process32FirstW(snapshot.0, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID != 0
+                    && entry.th32ProcessID != current_pid
+                    && process_name_matches(&entry.szExeFile)
+                {
+                    if let Ok(handle) = OpenProcess(
+                        PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                        false,
+                        entry.th32ProcessID,
+                    ) {
+                        let _ = TerminateProcess(handle, 1);
+                        match OwnedHandle::new(handle) {
+                            Some(handle) => processes.push(handle),
+                            None => {
+                                let _ = CloseHandle(handle);
+                            }
+                        }
+                    }
+                }
+
+                if Process32NextW(snapshot.0, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(snapshot);
+
+    let deadline = Instant::now() + Duration::from_millis(HELPER_TERMINATE_WAIT_MS);
+    for process in &processes {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let milliseconds = remaining.as_millis().min(u32::MAX as u128) as u32;
+        unsafe {
+            let _ = WaitForSingleObject(process.0, milliseconds);
+        }
+    }
+}
+
+fn process_name_matches(raw: &[u16]) -> bool {
+    let length = raw.iter().position(|&unit| unit == 0).unwrap_or(raw.len());
+    String::from_utf16_lossy(&raw[..length]).eq_ignore_ascii_case(HELPER_EXE_NAME)
+}
+
+fn launch_helper_process(helper: &Path, working_dir: &Path) -> Result<(), String> {
+    let operation = wide_string(SHELL_VERB_OPEN);
+    let helper_wide = wide_string(&helper.to_string_lossy());
+    let working_dir_wide = wide_string(&working_dir.to_string_lossy());
+
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(helper_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR(working_dir_wide.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW returned {code}"))
+    }
+}
+
+fn run_elevated_msi(msi_path: &Path) -> Result<MsiOutcome, String> {
+    let verb_wide = wide_string(SHELL_VERB_RUNAS);
+    let file_wide = wide_string(MSIEXEC_EXE_NAME);
+    let parameters = msi_parameters(msi_path);
+    let parameters_wide = wide_string(&parameters);
+
+    let mut execute_info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        hwnd: HWND(std::ptr::null_mut()),
+        lpVerb: PCWSTR(verb_wide.as_ptr()),
+        lpFile: PCWSTR(file_wide.as_ptr()),
+        lpParameters: PCWSTR(parameters_wide.as_ptr()),
+        lpDirectory: PCWSTR::null(),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    unsafe { ShellExecuteExW(&mut execute_info) }.map_err(|error| shell_execute_error(&error))?;
+
+    let process = OwnedHandle::new(execute_info.hProcess)
+        .ok_or_else(|| "ShellExecuteExW succeeded without a process handle".to_owned())?;
+
+    match unsafe { WaitForSingleObject(process.0, MSI_WAIT_TIMEOUT_MS) } {
+        windows::Win32::Foundation::WAIT_OBJECT_0 => {
+            let mut exit_code = 0_u32;
+            unsafe { GetExitCodeProcess(process.0, &mut exit_code) }
+                .map_err(|error| format!("GetExitCodeProcess failed: {error}"))?;
+            if msi_exit_succeeded(exit_code) {
+                Ok(MsiOutcome::Succeeded)
+            } else {
+                Ok(MsiOutcome::Failed(exit_code))
+            }
+        }
+        windows::Win32::Foundation::WAIT_TIMEOUT => Ok(MsiOutcome::TimedOut),
+        other => Err(format!(
+            "waiting for msiexec failed with wait status {}",
+            other.0
+        )),
+    }
+}
+
+fn shell_execute_error(error: &windows::core::Error) -> String {
+    let code = (error.code().0 as u32) & 0xFFFF;
+    if code == ERROR_CANCELLED.0 {
+        format!("The operation was canceled by the user (Windows error {code}).")
+    } else {
+        format!("ShellExecuteExW failed with Windows error {code}.")
+    }
+}
+
+/// Schedule deletion of a running helper after its process exits. A hidden
+/// `cmd.exe` child polls until the executable is no longer locked, then deletes
+/// it. `ping` supplies the delay without depending on console input. The path
+/// is passed through an environment variable so shell metacharacters in user
+/// profile paths are not parsed as commands.
+fn schedule_self_delete_command(exe: &Path) -> Result<(), String> {
+    const DELETE_LOOP: &str = r#"for /L %i in (1,1,300) do @(del /F /Q "%HULK_SMASH_DELETE_TARGET%" >nul 2>&1 & if not exist "%HULK_SMASH_DELETE_TARGET%" exit /b 0 & ping -n 2 127.0.0.1 >nul)"#;
+
+    let command_interpreter =
+        std::env::var_os("COMSPEC").unwrap_or_else(|| OsString::from("cmd.exe"));
+    let child = Command::new(command_interpreter)
+        .arg("/D")
+        .arg("/Q")
+        .arg("/C")
+        .raw_arg(DELETE_LOOP)
+        .env("HULK_SMASH_DELETE_TARGET", exe.as_os_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .map_err(|error| format!("failed to start self-delete command: {error}"))?;
+    // The detached child must outlive this process, so do not wait for it.
+    drop(child);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_and_uninstall_switches_are_recognized() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<OsString>>();
+
+        assert!(quiet_requested(&args(&["/quiet"])));
+        assert!(quiet_requested(&args(&["/qn"])));
+        assert!(quiet_requested(&args(&["--quiet"])));
+        assert!(quiet_requested(&args(&["/QUIET"])));
+        assert!(quiet_requested(&args(&["ignored", "--quiet", "extra"])));
+        assert!(!quiet_requested(&args(&["--uninstall"])));
+        assert!(!quiet_requested(&args(&["/quietly"])));
+
+        assert!(uninstall_requested(&args(&["--uninstall"])));
+        assert!(uninstall_requested(&args(&["/quiet", "--UNINSTALL"])));
+        assert!(!uninstall_requested(&args(&["/quiet", "/qn"])));
+        assert!(!uninstall_requested(&args(&["--uninstall-now"])));
+    }
+
+    #[test]
+    fn path_shapes_match_the_hulk_smash_layout() {
+        let local_app_data = Path::new(r"C:\Users\Example\AppData\Local");
+        let root = install_root(local_app_data);
+        assert_eq!(root, Path::new(r"C:\Users\Example\AppData\Local\HulkSmash"));
+        assert_eq!(app_dir(local_app_data), root.join("app"));
+        assert_eq!(data_dir(local_app_data), root.join("data"));
+        assert_eq!(
+            helper_path(local_app_data),
+            root.join("app").join("hulk-helper.exe")
+        );
+        assert_eq!(
+            loader_path(local_app_data),
+            root.join("app").join("WebView2Loader.dll")
+        );
+        assert_eq!(
+            temp_msi_path(Path::new(r"C:\Temp")),
+            Path::new(r"C:\Temp\hulk-ldb-setup.msi")
+        );
+        assert_eq!(
+            desktop_shortcut_path(Path::new(r"C:\Users\Example\Desktop")),
+            Path::new(r"C:\Users\Example\Desktop\Hulk-Smash.lnk")
+        );
+        assert_eq!(
+            start_menu_shortcut_path(Path::new(r"C:\ProgramData\Programs")),
+            Path::new(r"C:\ProgramData\Programs\Hulk-Smash.lnk")
+        );
+        assert_eq!(
+            PathBuf::from(LEGACY_ALL_USERS_SHORTCUT_PATH),
+            Path::new(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Hulk-Smash.lnk")
+        );
+    }
+
+    #[test]
+    fn registry_and_command_line_strings_are_centralized() {
+        assert_eq!(
+            RUN_REGISTRY_SUBKEY,
+            r"Software\Microsoft\Windows\CurrentVersion\Run"
+        );
+        assert_eq!(RUN_VALUE_NAME, "HulkSmashHelper");
+        assert_eq!(
+            UNINSTALL_REGISTRY_SUBKEY,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\HulkSmash"
+        );
+        assert_eq!(UNINSTALL_VALUE_DISPLAY_NAME, "DisplayName");
+        assert_eq!(UNINSTALL_VALUE_DISPLAY_VERSION, "DisplayVersion");
+        assert_eq!(UNINSTALL_VALUE_UNINSTALL_STRING, "UninstallString");
+
+        let helper =
+            Path::new(r"C:\Users\Example User\AppData\Local\HulkSmash\app\hulk-helper.exe");
+        assert_eq!(
+            run_entry_value(helper),
+            r"C:\Users\Example User\AppData\Local\HulkSmash\app\hulk-helper.exe"
+        );
+        assert_eq!(
+            uninstall_command(helper),
+            r#""C:\Users\Example User\AppData\Local\HulkSmash\app\hulk-helper.exe" --uninstall"#
+        );
+        assert_eq!(
+            msi_parameters(Path::new(
+                r"C:\Users\Example User\AppData\Local\Temp\hulk-ldb-setup.msi"
+            )),
+            r#"/i "C:\Users\Example User\AppData\Local\Temp\hulk-ldb-setup.msi" /qn /norestart"#
+        );
+    }
+
+    #[test]
+    fn msi_success_codes_include_reboot_required_results() {
+        assert!(msi_exit_succeeded(0));
+        assert!(msi_exit_succeeded(3010));
+        assert!(msi_exit_succeeded(1641));
+        assert!(!msi_exit_succeeded(1603));
+        assert!(!msi_exit_succeeded(1223));
+    }
+
+    #[test]
+    fn deferred_self_delete_command_removes_a_file() {
+        let directory = std::env::temp_dir().join(format!(
+            "hulk-smash-self-delete-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("create self-delete test directory");
+        let file = directory.join("helper & payload.tmp");
+        fs::write(&file, b"temporary").expect("write self-delete test file");
+
+        schedule_self_delete_command(&file).expect("start deferred delete command");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while file.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let exists = file.exists();
+        let _ = fs::remove_dir_all(&directory);
+        assert!(
+            !exists,
+            "deferred self-delete command did not remove the file"
+        );
+    }
+
+    #[test]
+    fn existing_shortcut_can_be_created_replaced_and_deleted() {
+        let directory =
+            std::env::temp_dir().join(format!("hulk-smash-shortcut-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("create shortcut test directory");
+        let target = directory.join("hulk-helper.exe");
+        fs::write(&target, b"placeholder target").expect("write shortcut target placeholder");
+        let shortcut = directory.join("Hulk-Smash.lnk");
+
+        create_shell_link(&shortcut, &target, &directory, PRODUCT_NAME)
+            .expect("create first shell link");
+        let first_length = fs::metadata(&shortcut).expect("stat first shortcut").len();
+        assert!(first_length > 0);
+
+        create_shell_link(&shortcut, &target, &directory, PRODUCT_NAME)
+            .expect("replace shell link");
+        assert!(
+            fs::metadata(&shortcut)
+                .expect("stat replaced shortcut")
+                .len()
+                > 0
+        );
+
+        let mut host = SystemHost;
+        host.delete_shortcut(&shortcut).expect("delete shortcut");
+        assert!(!shortcut.exists());
+        host.delete_shortcut(&shortcut)
+            .expect("deleting a missing shortcut is successful");
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+}
