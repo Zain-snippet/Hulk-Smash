@@ -71,6 +71,10 @@ impl MockService {
             while !stop_for_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Accepted sockets inherit the listener's non-blocking
+                        // mode on Windows; restore blocking I/O so reads wait
+                        // for request data instead of failing with WouldBlock.
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let request = match read_request(&mut stream) {
                             Ok(request) => request,
@@ -201,7 +205,21 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> std::io::R
         body.len()
     );
     stream.write_all(response.as_bytes())?;
-    stream.flush()
+    stream.flush()?;
+    // Graceful close: send FIN first so WinHTTP sees a complete response,
+    // then drain until the client closes. Dropping the socket without this
+    // can emit a TCP RST that discards buffered response data on the client
+    // (intermittent 0x80072F78 on loopback).
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut drain = [0u8; 1024];
+    loop {
+        match stream.read(&mut drain) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => continue,
+        }
+    }
+    Ok(())
 }
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -231,12 +249,14 @@ fn fingerprint() -> DeviceFingerprint {
 fn mock_handler(request: &RecordedRequest) -> (u16, String) {
     let path = request.path();
     if request.method == shared::HTTP_METHOD_GET && path == shared::API_UPDATE_MANIFEST_PATH {
+        // No download_url: apply_update must fail fast with "manifest has no
+        // download_url" instead of fetching a URL that cannot resolve in the
+        // wire test sandbox.
         return (
             200,
             json!({
                 "version": "99.0.0",
                 "force": "force=1",
-                "download_url": "https://api.hulk-smash.invalid/update/hulk-smash.exe",
                 "notes": "wire test"
             })
             .to_string(),
@@ -337,7 +357,12 @@ fn mock_service_contract_covers_auth_checkout_update_and_telemetry() {
     let accounts = AuthService::with_fingerprint(&api, &dir, fp).with_telemetry(telemetry.clone());
 
     let sign_in = accounts.sign_in();
-    assert_eq!(sign_in.result, shared::AUTH_RESULT_WAITING_SIGN_IN);
+    assert_eq!(
+        sign_in.result,
+        shared::AUTH_RESULT_WAITING_SIGN_IN,
+        "sign_in detail: {:?}",
+        sign_in.detail
+    );
     assert_eq!(sign_in.status, shared::STATUS_SIGN_IN_PENDING);
     assert_eq!(
         sign_in.open_url.as_deref(),
@@ -345,7 +370,12 @@ fn mock_service_contract_covers_auth_checkout_update_and_telemetry() {
     );
 
     let first_check = accounts.check_account();
-    assert_eq!(first_check.result, shared::AUTH_RESULT_READY);
+    assert_eq!(
+        first_check.result,
+        shared::AUTH_RESULT_READY,
+        "first_check detail: {:?}",
+        first_check.detail
+    );
     assert_eq!(first_check.status, shared::STATUS_READY);
     let credentials = auth::load_credentials(&dir)
         .expect("load credentials")
@@ -359,11 +389,21 @@ fn mock_service_contract_covers_auth_checkout_update_and_telemetry() {
     assert!(credentials.pending_session.is_none());
 
     let second_check = accounts.check_account();
-    assert_eq!(second_check.result, shared::AUTH_RESULT_READY);
+    assert_eq!(
+        second_check.result,
+        shared::AUTH_RESULT_READY,
+        "second_check detail: {:?}",
+        second_check.detail
+    );
     assert_eq!(second_check.status, shared::STATUS_READY);
 
     let checkout = accounts.add_time();
-    assert_eq!(checkout.result, shared::AUTH_RESULT_READY);
+    assert_eq!(
+        checkout.result,
+        shared::AUTH_RESULT_READY,
+        "checkout detail: {:?}",
+        checkout.detail
+    );
     assert_eq!(checkout.status, shared::STATUS_READY);
     assert_eq!(
         checkout.open_url.as_deref(),
@@ -388,7 +428,9 @@ fn mock_service_contract_covers_auth_checkout_update_and_telemetry() {
     assert!(presenter.offered.is_empty());
     assert_eq!(
         update::apply_update(&manifest, Some(&telemetry)),
-        Err(update::UpdateApplyError::NotStaticallyEstablished)
+        Err(update::UpdateApplyError::Io(
+            "manifest has no download_url".to_owned()
+        ))
     );
 
     let upload = telemetry.upload_pending(&api).expect("upload telemetry");
@@ -526,7 +568,7 @@ fn mock_service_contract_covers_auth_checkout_update_and_telemetry() {
         shared::DIAG_EVENT_UPDATE_CHECK,
         shared::DIAG_EVENT_UPDATE_AVAILABLE,
         shared::DIAG_EVENT_UPDATE_FORCED,
-        shared::DIAG_EVENT_UPDATE_DOWNLOAD,
+        shared::DIAG_EVENT_UPDATE_DOWNLOAD_START,
     ] {
         assert!(
             names.contains(&required),

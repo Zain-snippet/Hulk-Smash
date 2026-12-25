@@ -79,6 +79,10 @@ pub enum NetError {
         message: Option<String>,
     },
     InvalidResponse(String),
+    ResponseTooLarge {
+        limit: usize,
+        received: usize,
+    },
 }
 
 impl NetError {
@@ -86,9 +90,10 @@ impl NetError {
     pub fn user_message(&self) -> &'static str {
         match self {
             NetError::InvalidResponse(_) => shared::AUTH_RESULT_INVALID_RESPONSE,
-            NetError::InvalidUrl(_) | NetError::Transport(_) | NetError::HttpStatus { .. } => {
-                shared::AUTH_RESULT_NETWORK_ERROR
-            }
+            NetError::InvalidUrl(_)
+            | NetError::Transport(_)
+            | NetError::HttpStatus { .. }
+            | NetError::ResponseTooLarge { .. } => shared::AUTH_RESULT_NETWORK_ERROR,
         }
     }
 }
@@ -103,6 +108,12 @@ impl fmt::Display for NetError {
                 None => write!(formatter, "HTTP status {status}"),
             },
             NetError::InvalidResponse(detail) => write!(formatter, "invalid response: {detail}"),
+            NetError::ResponseTooLarge { limit, received } => {
+                write!(
+                    formatter,
+                    "response too large: received {received} bytes, limit {limit}"
+                )
+            }
         }
     }
 }
@@ -229,12 +240,16 @@ impl JsonTransport for WinHttpTransport {
         if serialized_body.is_some() {
             headers.push_str("Content-Type: application/json\r\n");
         }
-        let headers_wide: Vec<u16> = headers.encode_utf16().collect();
+        // WinHTTP requires a null-terminated header string whose declared
+        // length excludes the terminator; including it fails with
+        // ERROR_INVALID_PARAMETER.
+        let headers_wide = wide_null(&headers);
+        let headers_slice = &headers_wide[..headers_wide.len() - 1];
         let body_slice = serialized_body.as_deref().unwrap_or(&[]);
         unsafe {
             WinHttpSendRequest(
                 request,
-                Some(&headers_wide),
+                Some(headers_slice),
                 if body_slice.is_empty() {
                     None
                 } else {
@@ -534,6 +549,162 @@ impl ApiClient {
         let response = self.post_json(path, &value)?;
         serde_json::from_value(response.body)
             .map_err(|error| NetError::InvalidResponse(error.to_string()))
+    }
+
+    /// Downloads raw bytes from an absolute URL over WinHTTP with a bounded size.
+    /// The URL must be HTTPS. Returns the response body as `Vec<u8>`.
+    pub fn download_bytes(&self, url: &str, max_size: usize) -> Result<Vec<u8>, NetError> {
+        let parsed = ParsedUrl::parse(url)?;
+        if !parsed.secure {
+            return Err(NetError::InvalidUrl(
+                "download URLs must use HTTPS".to_owned(),
+            ));
+        }
+
+        let agent = wide_null(&shared::user_agent());
+        let session = unsafe {
+            WinHttpOpen(
+                PCWSTR(agent.as_ptr()),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        };
+        if session.is_null() {
+            return Err(last_transport_error("WinHttpOpen"));
+        }
+        let _session = HandleGuard(session);
+        unsafe {
+            WinHttpSetTimeouts(
+                session,
+                RESOLVE_TIMEOUT_MS,
+                CONNECT_TIMEOUT_MS,
+                SEND_TIMEOUT_MS,
+                RECEIVE_TIMEOUT_MS,
+            )
+            .map_err(|error| NetError::Transport(format!("WinHttpSetTimeouts: {error}")))?;
+        }
+
+        let host = wide_null(&parsed.host);
+        let connection = unsafe { WinHttpConnect(session, PCWSTR(host.as_ptr()), parsed.port, 0) };
+        if connection.is_null() {
+            return Err(last_transport_error("WinHttpConnect"));
+        }
+        let _connection = HandleGuard(connection);
+
+        let verb = HttpMethod::Get.as_wide();
+        let path = wide_null(&parsed.path);
+        let flags = WINHTTP_FLAG_SECURE;
+        let request = unsafe {
+            WinHttpOpenRequest(
+                connection,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                ptr::null(),
+                flags,
+            )
+        };
+        if request.is_null() {
+            return Err(last_transport_error("WinHttpOpenRequest"));
+        }
+        let _request = HandleGuard(request);
+
+        let disable_redirects: u32 = WINHTTP_DISABLE_REDIRECTS;
+        unsafe {
+            WinHttpSetOption(
+                Some(request),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(std::slice::from_raw_parts(
+                    (&disable_redirects as *const u32).cast::<u8>(),
+                    size_of::<u32>(),
+                )),
+            )
+            .map_err(|error| {
+                NetError::Transport(format!("WinHttpSetOption(DISABLE_REDIRECTS): {error}"))
+            })?;
+        }
+
+        // Same rule as send_json: null-terminated, declared length excludes
+        // the terminator.
+        let headers_wide = wide_null("Accept: */*\r\n");
+        let headers_slice = &headers_wide[..headers_wide.len() - 1];
+        unsafe {
+            WinHttpSendRequest(request, Some(headers_slice), None, 0, 0, 0)
+                .map_err(|error| NetError::Transport(format!("WinHttpSendRequest: {error}")))?;
+            WinHttpReceiveResponse(request, ptr::null_mut())
+                .map_err(|error| NetError::Transport(format!("WinHttpReceiveResponse: {error}")))?;
+        }
+
+        let status = query_status(request)?;
+        if !(200..300).contains(&status) {
+            let mut err_body = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let mut available = 0u32;
+                unsafe { WinHttpQueryDataAvailable(request, &mut available) }.map_err(|error| {
+                    NetError::Transport(format!("WinHttpQueryDataAvailable: {error}"))
+                })?;
+                if available == 0 {
+                    break;
+                }
+                let requested = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
+                let mut read = 0u32;
+                unsafe {
+                    WinHttpReadData(request, buffer.as_mut_ptr().cast(), requested, &mut read)
+                }
+                .map_err(|error| NetError::Transport(format!("WinHttpReadData: {error}")))?;
+                if read == 0 {
+                    break;
+                }
+                err_body.extend_from_slice(&buffer[..read as usize]);
+            }
+            let message = String::from_utf8_lossy(&err_body)
+                .trim()
+                .chars()
+                .take(200)
+                .collect::<String>();
+            return Err(NetError::HttpStatus {
+                status,
+                message: Some(message),
+            });
+        }
+
+        let mut output = Vec::new();
+        loop {
+            let mut available = 0u32;
+            unsafe { WinHttpQueryDataAvailable(request, &mut available) }.map_err(|error| {
+                NetError::Transport(format!("WinHttpQueryDataAvailable: {error}"))
+            })?;
+            if available == 0 {
+                break;
+            }
+            let chunk_size = (available as usize)
+                .min(READ_CHUNK_SIZE)
+                .min(max_size.saturating_sub(output.len()));
+            if chunk_size == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; chunk_size];
+            let requested = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+            let mut read = 0u32;
+            unsafe { WinHttpReadData(request, chunk.as_mut_ptr().cast(), requested, &mut read) }
+                .map_err(|error| NetError::Transport(format!("WinHttpReadData: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            let count = (read as usize).min(chunk.len());
+            if output.len().saturating_add(count) > max_size {
+                return Err(NetError::ResponseTooLarge {
+                    limit: max_size,
+                    received: output.len() + count,
+                });
+            }
+            output.extend_from_slice(&chunk[..count]);
+        }
+        Ok(output)
     }
 }
 

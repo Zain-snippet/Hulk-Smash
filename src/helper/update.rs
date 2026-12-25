@@ -9,13 +9,19 @@
 //! [`UpdateApplyError::NotStaticallyEstablished`].
 
 use std::cmp::Ordering;
+use std::env;
 use std::fmt;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::Command;
 
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 
 use crate::shared;
 
+use super::auth;
 use super::net::{ApiClient, NetError, url_encode};
 use super::telemetry::TelemetryStore;
 
@@ -229,32 +235,122 @@ pub fn handle_update_decision(
     }
 }
 
-/// Explicitly isolated update download/apply stub. `plan.md` section 1.5 marks
-/// the exact download/apply behavior as not statically established, so no
-/// target behavior is guessed here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Errors from applying an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateApplyError {
-    NotStaticallyEstablished,
+    Io(String),
+    VerificationFailed,
+    SpawnFailed(i32),
 }
 
 impl fmt::Display for UpdateApplyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(shared::MSG_UPDATE_DOWNLOAD_UNAVAILABLE)
+        match self {
+            UpdateApplyError::Io(msg) => write!(formatter, "IO error: {msg}"),
+            UpdateApplyError::VerificationFailed => {
+                write!(formatter, "SHA-256 verification failed")
+            }
+            UpdateApplyError::SpawnFailed(code) => {
+                write!(
+                    formatter,
+                    "Failed to launch update helper (exit code {code})"
+                )
+            }
+        }
     }
 }
 
 impl std::error::Error for UpdateApplyError {}
 
-/// Records an update download attempt and reports that download/apply is not
-/// defined by the Hulk-Smash contract yet.
+/// Maximum update download size (100 MiB).
+const MAX_DOWNLOAD_SIZE: usize = 100 * 1024 * 1024;
+
+/// Computes the SHA-256 hex digest of a file using Windows CNG.
+fn sha256_file_hex(path: &Path) -> Result<String, UpdateApplyError> {
+    let mut data = Vec::new();
+    File::open(path)
+        .map_err(|e| UpdateApplyError::Io(e.to_string()))?
+        .read_to_end(&mut data)
+        .map_err(|e| UpdateApplyError::Io(e.to_string()))?;
+    Ok(auth::sha256_hex(&data))
+}
+
+/// Downloads the new `hulk-setup.exe` over HTTPS, verifies its SHA-256 hash
+/// when the manifest provides one, writes it atomically to `%TEMP%`, spawns it
+/// with `/quiet`, and cleans up the temporary file on failure.
+///
+/// The caller is responsible for exiting the helper process after a successful
+/// spawn so the installed update can take over.
 pub fn apply_update(
-    _manifest: &UpdateManifest,
+    manifest: &UpdateManifest,
     telemetry: Option<&TelemetryStore>,
 ) -> Result<(), UpdateApplyError> {
     if let Some(store) = telemetry {
-        let _ = store.record_event(shared::DIAG_EVENT_UPDATE_DOWNLOAD);
+        let _ = store.record_event(shared::DIAG_EVENT_UPDATE_DOWNLOAD_START);
     }
-    Err(UpdateApplyError::NotStaticallyEstablished)
+
+    let temp_dir = env::var("TEMP").map_err(|e| UpdateApplyError::Io(e.to_string()))?;
+    let tmp_path = Path::new(&temp_dir).join("hulk-setup.exe.tmp");
+    let final_path = Path::new(&temp_dir).join("hulk-setup.exe");
+
+    // Remove any leftover temp files from a previous failed attempt.
+    let _ = std::fs::remove_file(&tmp_path);
+    let _ = std::fs::remove_file(&final_path);
+
+    let download_url = manifest
+        .download_url
+        .as_deref()
+        .ok_or_else(|| UpdateApplyError::Io("manifest has no download_url".to_owned()))?;
+
+    // Download the binary over HTTPS with a bounded size.
+    let client = ApiClient::production();
+    let bytes = client
+        .download_bytes(download_url, MAX_DOWNLOAD_SIZE)
+        .map_err(|e| UpdateApplyError::Io(e.to_string()))?;
+
+    // Write to a temporary file first (atomic staging).
+    {
+        let mut file = File::create(&tmp_path).map_err(|e| UpdateApplyError::Io(e.to_string()))?;
+        file.write_all(&bytes)
+            .map_err(|e| UpdateApplyError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| UpdateApplyError::Io(e.to_string()))?;
+    }
+
+    // Verify SHA-256 when the manifest supplies it.
+    if let Some(expected_hash) = &manifest.sha256 {
+        let actual_hash = sha256_file_hex(&tmp_path)?;
+        if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+            let _ = std::fs::remove_file(&tmp_path);
+            if let Some(store) = telemetry {
+                let _ = store.record_event(shared::DIAG_EVENT_UPDATE_FAILURE);
+            }
+            return Err(UpdateApplyError::VerificationFailed);
+        }
+    }
+
+    // Rename temp file to final name.
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| UpdateApplyError::Io(e.to_string()))?;
+
+    // Spawn the update helper with /quiet (silent install).
+    let status = Command::new(&final_path)
+        .arg(shared::SWITCH_QUIET)
+        .status()
+        .map_err(|e| UpdateApplyError::Io(e.to_string()))?;
+
+    if !status.success() {
+        let _ = std::fs::remove_file(&final_path);
+        if let Some(store) = telemetry {
+            let _ = store.record_event(shared::DIAG_EVENT_UPDATE_FAILURE);
+        }
+        return Err(UpdateApplyError::SpawnFailed(status.code().unwrap_or(-1)));
+    }
+
+    if let Some(store) = telemetry {
+        let _ = store.record_event(shared::DIAG_EVENT_UPDATE_INSTALL_SUCCESS);
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -387,6 +483,9 @@ mod tests {
         assert!(optional_presenter.forced.is_empty());
 
         let action = apply_update(&manifest, None);
-        assert_eq!(action, Err(UpdateApplyError::NotStaticallyEstablished));
+        assert!(matches!(
+            action,
+            Err(UpdateApplyError::Io(_)) | Err(UpdateApplyError::SpawnFailed(_))
+        ));
     }
 }

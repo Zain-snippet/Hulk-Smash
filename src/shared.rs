@@ -409,6 +409,17 @@ pub const MSG_UPDATE_DOWNLOAD_UNAVAILABLE: &str =
 pub const MSG_RESET_LOCAL_ACCOUNT_CONFIRM: &str =
     "Remove the local Hulk-Smash device key and saved credentials?";
 
+/// Update download/apply notices and telemetry events for the
+/// [`apply_update`](crate::helper::update::apply_update) contract.
+pub const DIAG_EVENT_UPDATE_DOWNLOAD_START: &str = "update_download_start";
+pub const DIAG_EVENT_UPDATE_DOWNLOAD_SUCCESS: &str = "update_download_success";
+pub const DIAG_EVENT_UPDATE_INSTALL_SUCCESS: &str = "update_install_success";
+pub const DIAG_EVENT_UPDATE_FAILURE: &str = "update_failure";
+pub const MSG_UPDATE_DOWNLOAD_START: &str = "Downloading update";
+pub const MSG_UPDATE_DOWNLOAD_SUCCESS: &str = "Update downloaded successfully";
+pub const MSG_UPDATE_INSTALL_SUCCESS: &str = "Update installed successfully";
+pub const MSG_UPDATE_FAILURE: &str = "Update failed";
+
 /// Quiet-aware setup and uninstall notices. Dialogs are never shown in quiet
 /// mode; the exit code still reports success or failure.
 pub const MSG_LOCALAPPDATA_UNAVAILABLE: &str = "LOCALAPPDATA is not available.";

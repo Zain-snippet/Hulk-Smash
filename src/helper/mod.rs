@@ -1006,10 +1006,22 @@ impl update::UpdatePresenter for DialogUpdatePresenter {
     }
 }
 
-fn apply_update_and_notify(manifest: &update::UpdateManifest) {
+fn apply_update_and_notify(control: HWND, manifest: &update::UpdateManifest) {
     let telemetry = with_state(|state| state.telemetry.clone()).flatten();
     match update::apply_update(manifest, telemetry.as_ref()) {
-        Ok(()) => {}
+        Ok(()) => {
+            record_local_diagnostic(shared::DIAG_EVENT_UPDATE_INSTALL_SUCCESS);
+            show_notice(shared::MSG_UPDATE_INSTALL_SUCCESS, false);
+            // Exit the helper so the installed update can take over.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(control),
+                    shared::CONTROL_STOP_MESSAGE,
+                    WPARAM(shared::CONTROL_STOP_WPARAM),
+                    LPARAM(0),
+                )
+            };
+        }
         Err(error) => {
             record_local_diagnostic_with_detail(
                 shared::DIAG_EVENT_UPDATE_DOWNLOAD_FAILED,
@@ -1025,11 +1037,11 @@ fn handle_update_decision_ui(control: HWND, decision: update::UpdateDecision) {
     match update::handle_update_decision(decision, &mut presenter) {
         update::UpdateAction::None | update::UpdateAction::OptionalDismissed => {}
         update::UpdateAction::OptionalAccepted(manifest) => {
-            apply_update_and_notify(&manifest);
+            apply_update_and_notify(control, &manifest);
         }
         update::UpdateAction::Forced(manifest) => {
             set_status(shared::STATUS_UPDATE_REQUIRED);
-            apply_update_and_notify(&manifest);
+            apply_update_and_notify(control, &manifest);
         }
     }
     spawn_telemetry_upload_worker(control);
