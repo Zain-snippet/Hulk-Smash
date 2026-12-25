@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Hulk-Smash v0.1.0 workspace preview">
+  <title>Hulk-Smash v0.1.0</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">HS</div>
+        <div>
+          <h1>Hulk-Smash <span class="version">v0.1.0</span></h1>
+          <p class="subtitle">Workspace preview</p>
+        </div>
+      </div>
+      <div class="status-pill" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>Status: <strong id="statusText">Online</strong></span>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="card assistant-card" aria-labelledby="assistant-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="assistant-heading">Assistant preview</h2>
+            <p class="card-note">This interface is live in your browser. Backend services are not connected yet.</p>
+          </div>
+          <span class="tag">Local preview</span>
+        </div>
+
+        <div class="message-list" id="messageList" aria-live="polite" aria-label="Preview conversation"></div>
+
+        <form class="composer" id="messageForm">
+          <label class="sr-only" for="messageInput">Message for the assistant preview</label>
+          <textarea
+            id="messageInput"
+            name="message"
+            rows="2"
+            maxlength="500"
+            placeholder="Write a message to preview the assistant layout..."
+            autocomplete="off"
+          ></textarea>
+          <div class="composer-footer">
+            <span class="hint" id="messageHint">Preview messages stay in this tab only.</span>
+            <button class="button primary" type="submit">Send preview</button>
+          </div>
+        </form>
+      </section>
+
+      <div class="side-column">
+        <section class="card session-card" aria-labelledby="session-heading">
+          <div class="card-header">
+            <h2 id="session-heading">Current session</h2>
+            <span class="tag" id="sessionState">Active</span>
+          </div>
+
+          <div class="clock-block">
+            <span class="eyebrow">Local time</span>
+            <strong class="clock-time" id="clockTime">--:--:--</strong>
+            <span class="clock-date" id="clockDate">Loading date...</span>
+          </div>
+
+          <dl class="info-list">
+            <div class="info-row">
+              <dt>Session ID</dt>
+              <dd><code id="sessionId">...</code></dd>
+            </div>
+            <div class="info-row">
+              <dt>Started</dt>
+              <dd id="sessionStarted">...</dd>
+            </div>
+            <div class="info-row">
+              <dt>Elapsed</dt>
+              <dd id="sessionElapsed">00:00:00</dd>
+            </div>
+            <div class="info-row">
+              <dt>Time zone</dt>
+              <dd id="timeZone">...</dd>
+            </div>
+            <div class="info-row">
+              <dt>Last status check</dt>
+              <dd id="lastChecked">...</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section class="card controls-card" aria-labelledby="controls-heading">
+          <div class="card-header">
+            <h2 id="controls-heading">Quick controls</h2>
+          </div>
+          <div class="button-stack">
+            <button class="button" type="button" id="refreshStatus">Refresh status</button>
+            <button class="button" type="button" id="copySummary">Copy session summary</button>
+            <button class="button" type="button" id="newSession">Start new session</button>
+          </div>
+          <p class="action-feedback" id="actionFeedback" role="status" aria-live="polite"></p>
+        </section>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <span>Hulk-Smash v0.1.0</span>
+      <span>Static preview on GitHub Pages. Backend services are not connected yet.</span>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

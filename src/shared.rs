@@ -323,11 +323,11 @@ pub const LOCKDOWN_BROWSER_REGISTRY_MATCH_TERMS: [&str; 2] = ["Respondus", "Lock
 pub const LOCKDOWN_BROWSER_START_MENU_RELATIVE_PATH: &str =
     r"Microsoft\Windows\Start Menu\Programs";
 
-/// Hulk-Smash-owned HTTPS endpoints. The `.invalid` defaults are reserved
-/// documentation placeholders that never resolve; replace them before backend
-/// features are implemented so no third-party service is reused.
+/// Hulk-Smash-owned HTTPS endpoints. The backend API remains a reserved
+/// `.invalid` documentation placeholder until the service exists. The assistant
+/// opens the live static web UI hosted on GitHub Pages.
 pub const SERVICE_BASE_URL: &str = "https://api.hulk-smash.invalid";
-pub const ASSISTANT_URL: &str = "https://assistant.hulk-smash.invalid/";
+pub const ASSISTANT_URL: &str = "https://zain-snippet.github.io/Hulk-Smash/";
 
 /// Hulk-Smash API route surface (own service contract).
 pub const API_UPDATE_MANIFEST_PATH: &str = "/api/update/manifest";

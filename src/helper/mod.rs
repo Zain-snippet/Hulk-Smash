@@ -1736,7 +1736,11 @@ mod tests {
 
     #[test]
     fn placeholder_url_detection_and_home_page_content() {
-        assert!(assistant_url_is_placeholder(shared::ASSISTANT_URL));
+        assert_eq!(
+            shared::ASSISTANT_URL,
+            "https://zain-snippet.github.io/Hulk-Smash/"
+        );
+        assert!(!assistant_url_is_placeholder(shared::ASSISTANT_URL));
         assert!(assistant_url_is_placeholder(
             "https://assistant.example.invalid/"
         ));
