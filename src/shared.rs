@@ -66,6 +66,25 @@ pub const HELPER_EXE_NAME: &str = "hulk-helper.exe";
 /// Opaque WebView2 loader deployed beside the helper and loaded from there.
 pub const WEBVIEW2_LOADER_FILE_NAME: &str = "WebView2Loader.dll";
 
+/// WebView2 loader exports loaded dynamically from the deployed loader DLL.
+pub const WEBVIEW2_LOADER_EXPORT_VERSION: &str = "GetAvailableCoreWebView2BrowserVersionString";
+pub const WEBVIEW2_LOADER_EXPORT_CREATE_ENVIRONMENT: &str =
+    "CreateCoreWebView2EnvironmentWithOptions";
+
+/// WebView2 browser profile directory under the Hulk-Smash data directory.
+pub const WEBVIEW2_USER_DATA_DIR_NAME: &str = "webview2";
+
+/// Official Microsoft WebView2 download page offered when the loader or
+/// runtime is missing. This is an external prerequisite page, not a
+/// Hulk-Smash endpoint or a reused target domain.
+pub const WEBVIEW2_DOWNLOAD_URL: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+
+/// Global JavaScript object installed by the local WebView2 bridge script.
+pub const WEBVIEW2_BRIDGE_OBJECT: &str = "hulkSmashBridge";
+
+/// Bounded text captured from keyboard/clipboard forwarding to the bridge.
+pub const INPUT_FORWARD_TEXT_LIMIT: usize = 4096;
+
 /// Directory names under `%LOCALAPPDATA%`.
 pub const INSTALL_ROOT_DIR_NAME: &str = "HulkSmash";
 pub const APP_DIR_NAME: &str = "app";
@@ -206,6 +225,9 @@ pub const STATUS_CHECKOUT_UNAVAILABLE: &str = "Checkout unavailable";
 pub const STATUS_UPDATE_REQUIRED: &str = "Hulk-Smash update required";
 pub const STATUS_READY: &str = "Hulk-Smash is ready";
 pub const STATUS_ACCOUNT_FILES_UNAVAILABLE: &str = "Account files are unavailable";
+pub const STATUS_WEBVIEW2_LOADER_MISSING: &str = "WebView2 loader missing";
+pub const STATUS_WEBVIEW2_RUNTIME_MISSING: &str = "WebView2 Runtime required";
+pub const STATUS_WEBVIEW2_UNAVAILABLE: &str = "WebView2 unavailable";
 
 /// Diagnostic event names used by helper self-checks and recorded for the
 /// Diagnostics view. Persisted/uploaded telemetry is added in Milestone 5.
@@ -227,6 +249,25 @@ pub const DIAG_EVENT_CTRL_SHIFT_B: &str = "hotkey_ctrl_shift_b";
 pub const DIAG_EVENT_CONTROL_STOP: &str = "control_stop";
 pub const DIAG_EVENT_MUTEX_ACQUIRED: &str = "mutex_ok";
 pub const DIAG_EVENT_SINGLE_INSTANCE: &str = "single_instance";
+pub const DIAG_EVENT_WEBVIEW_LOADER_MISSING: &str = "webview_loader_missing";
+pub const DIAG_EVENT_WEBVIEW_RUNTIME_MISSING: &str = "webview_runtime_missing";
+pub const DIAG_EVENT_WEBVIEW_READY: &str = "webview_ready";
+pub const DIAG_EVENT_WEBVIEW_START_FAILED: &str = "webview_start_failed";
+pub const DIAG_EVENT_WEBVIEW_NAVIGATION_OK: &str = "webview_navigation_ok";
+pub const DIAG_EVENT_WEBVIEW_NAVIGATION_FAILED: &str = "webview_navigation_failed";
+pub const DIAG_EVENT_WEBVIEW_ASSISTANT_NAVIGATION: &str = "webview_assistant_navigation";
+pub const DIAG_EVENT_WEBVIEW_ASSISTANT_NAVIGATION_FAILED: &str =
+    "webview_assistant_navigation_failed";
+pub const DIAG_EVENT_WEBVIEW_TYPING_CHECK_OK: &str = "webview_typing_check_ok";
+pub const DIAG_EVENT_WEBVIEW_TYPING_CHECK_FAILED: &str = "webview_typing_check_failed";
+pub const DIAG_EVENT_WEBVIEW_READ: &str = "webview_read";
+pub const DIAG_EVENT_WEBVIEW_SENT: &str = "webview_sent";
+pub const DIAG_EVENT_WEBVIEW_BRIDGE_ERROR: &str = "webview_bridge_error";
+pub const DIAG_EVENT_HOOK_INSTALLED: &str = "hook_installed";
+pub const DIAG_EVENT_HOOK_UNINSTALLED: &str = "hook_uninstalled";
+pub const DIAG_EVENT_HOOK_FAILED: &str = "hook_failed";
+pub const DIAG_EVENT_INPUT_OK: &str = "input_ok";
+pub const DIAG_EVENT_INPUT_CLIPBOARD: &str = "input_clipboard";
 pub const DIAGNOSTIC_EVENT_LIMIT: usize = 256;
 
 /// Fixed LockDown Browser locations checked before staging the third-party MSI.
@@ -302,6 +343,14 @@ pub const MSG_LAUNCH_FAILED: &str = "Hulk-Smash was installed, but the helper co
 pub const MSG_INSTALL_SUCCESS: &str = "Hulk-Smash has been installed.";
 pub const MSG_UNINSTALL_SUCCESS: &str = "Hulk-Smash has been uninstalled.";
 pub const MSG_UNINSTALL_FAILED: &str = "Could not uninstall Hulk-Smash.";
+
+/// WebView2 prerequisite notices. The loader is deployed with Hulk-Smash; the
+/// runtime is an external Microsoft prerequisite installed from the official
+/// WebView2 page.
+pub const MSG_WEBVIEW2_LOADER_MISSING: &str = "Hulk-Smash could not find WebView2Loader.dll in its install folder. Reinstall Hulk-Smash with the WebView2 loader included, or install the Microsoft Edge WebView2 Runtime from Microsoft's official page.";
+pub const MSG_WEBVIEW2_RUNTIME_MISSING: &str = "Microsoft Edge WebView2 Runtime is required to show the Hulk-Smash assistant. Install the runtime from Microsoft's official page, then restart Hulk-Smash.";
+pub const MSG_WEBVIEW2_DOWNLOAD_PROMPT: &str =
+    "Open Microsoft's official WebView2 download page now?";
 
 /// Hulk-Smash install locations derived from `%LOCALAPPDATA%`.
 pub fn install_root(local_app_data: &Path) -> PathBuf {

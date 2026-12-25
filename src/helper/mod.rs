@@ -22,6 +22,9 @@ use windows::Win32::Graphics::Gdi::{
     FillRect, GetMonitorInfoW, HBRUSH, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -43,8 +46,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
     WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -261,11 +264,28 @@ fn show_notice(message: &str, error: bool) {
     }
 }
 
+struct ComApartmentGuard;
+
+impl ComApartmentGuard {
+    fn init() -> Option<Self> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        hr.is_ok().then_some(Self)
+    }
+}
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
 fn run_helper() -> Result<(), String> {
     let Some(_instance) = acquire_single_instance()? else {
         // Another helper already owns the mutex; exit quietly.
         return Ok(());
     };
+    // WebView2 is COM-based and must be created on an initialized UI thread.
+    let _com = ComApartmentGuard::init();
 
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None) }
         .map_err(|error| format!("GetModuleHandleW failed: {error}"))?
@@ -347,6 +367,23 @@ fn run_helper() -> Result<(), String> {
 
     register_hotkeys(control);
     apply_capture_affinity(overlay);
+    input::install_hook(control);
+
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    match webview::start(overlay, local_app_data.as_deref()) {
+        webview::StartOutcome::Ready => {}
+        webview::StartOutcome::MissingLoader => {
+            set_status(shared::STATUS_WEBVIEW2_LOADER_MISSING);
+        }
+        webview::StartOutcome::MissingRuntime => {
+            set_status(shared::STATUS_WEBVIEW2_RUNTIME_MISSING);
+        }
+        webview::StartOutcome::Failed => {
+            set_status(shared::STATUS_WEBVIEW2_UNAVAILABLE);
+        }
+    }
 
     let timer_id = unsafe {
         SetTimer(
@@ -516,6 +553,7 @@ fn cleanup_after_loop() {
         if state.tray_added {
             remove_tray_icon(state.control);
         }
+        webview::shutdown();
         input::uninstall_hook();
         if !state.overlay.0.is_null() {
             unsafe {
@@ -561,6 +599,9 @@ fn set_overlay_visible(visible: bool) {
         check_overlay_placement(overlay);
         check_zorder(overlay);
         check_capture_affinity(overlay);
+        webview::sync_bounds(overlay);
+        webview::show_download_prompt_once();
+        webview::request_focus();
         input::set_overlay_active(true, control);
     } else {
         unsafe {
@@ -897,6 +938,7 @@ unsafe extern "system" fn control_window_proc(
                 with_state(|state| (state.overlay, state.overlay_visible))
             {
                 place_overlay(overlay);
+                webview::sync_bounds(overlay);
                 if visible {
                     check_overlay_placement(overlay);
                     check_zorder(overlay);
@@ -929,6 +971,7 @@ unsafe extern "system" fn control_window_proc(
                 if tray_added {
                     remove_tray_icon(hwnd);
                 }
+                webview::shutdown();
                 input::uninstall_hook();
                 if !overlay.0.is_null() {
                     unsafe {
@@ -976,8 +1019,13 @@ unsafe extern "system" fn overlay_window_proc(
             hide_overlay();
             LRESULT(0)
         }
+        WM_SIZE => {
+            webview::sync_bounds(hwnd);
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         WM_DISPLAYCHANGE => {
             place_overlay(hwnd);
+            webview::sync_bounds(hwnd);
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
