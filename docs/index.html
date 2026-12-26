@@ -28,9 +28,9 @@
         <div class="card-header">
           <div>
             <h2 id="assistant-heading">Assistant preview</h2>
-            <p class="card-note">This interface is live in your browser. Backend services are not connected yet.</p>
+            <p class="card-note" id="cardNote">This interface is live in your browser. Backend services are not connected yet.</p>
           </div>
-          <span class="tag">Local preview</span>
+          <span class="tag" id="connectionBadge">Local preview</span>
         </div>
 
         <div class="message-list" id="messageList" aria-live="polite" aria-label="Preview conversation"></div>
@@ -47,7 +47,7 @@
           ></textarea>
           <div class="composer-footer">
             <span class="hint" id="messageHint">Preview messages stay in this tab only.</span>
-            <button class="button primary" type="submit">Send preview</button>
+            <button class="button primary" id="sendButton" type="submit">Send preview</button>
           </div>
         </form>
       </section>
@@ -105,10 +105,15 @@
 
     <footer class="footer">
       <span>Hulk-Smash v0.1.0</span>
-      <span>Static preview on GitHub Pages. Backend services are not connected yet.</span>
+      <span id="footerNote">Static preview on GitHub Pages. Backend services are not connected yet.</span>
     </footer>
   </div>
 
+  <script>
+    // Set this to your deployed backend URL (for example "https://hulk-smash.up.railway.app"),
+    // or open the page with ?api=https://your-backend-url to connect live.
+    const API_BASE_URL = "";
+  </script>
   <script src="app.js"></script>
 </body>
 </html>

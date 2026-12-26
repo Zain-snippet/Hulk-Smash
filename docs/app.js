@@ -5,9 +5,50 @@
   const APP_NAME = "Hulk-Smash";
   const APP_VERSION = "v0.1.0";
 
+  function normalizeApiBaseUrl(value) {
+    const candidate = String(value || "").trim().replace(/\/+$/, "");
+    if (!candidate) {
+      return "";
+    }
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return "";
+      }
+      if (parsed.search || parsed.hash) {
+        return "";
+      }
+      return parsed.toString().replace(/\/+$/, "");
+    } catch (error) {
+      return "";
+    }
+  }
+
+  function resolveApiBaseUrl() {
+    let configured = "";
+    if (typeof API_BASE_URL === "string") {
+      configured = API_BASE_URL;
+    }
+
+    let queryOverride = "";
+    try {
+      queryOverride = new URLSearchParams(window.location.search).get("api") || "";
+    } catch (error) {
+      queryOverride = "";
+    }
+
+    return normalizeApiBaseUrl(queryOverride) || normalizeApiBaseUrl(configured);
+  }
+
+  const apiBaseUrl = resolveApiBaseUrl();
+  const liveMode = Boolean(apiBaseUrl);
+
   const elements = {
     statusPill: document.querySelector(".status-pill"),
     statusText: document.getElementById("statusText"),
+    assistantHeading: document.getElementById("assistant-heading"),
+    cardNote: document.getElementById("cardNote"),
+    connectionBadge: document.getElementById("connectionBadge"),
     clockTime: document.getElementById("clockTime"),
     clockDate: document.getElementById("clockDate"),
     sessionId: document.getElementById("sessionId"),
@@ -20,10 +61,12 @@
     messageForm: document.getElementById("messageForm"),
     messageInput: document.getElementById("messageInput"),
     messageHint: document.getElementById("messageHint"),
+    sendButton: document.getElementById("sendButton"),
     refreshStatus: document.getElementById("refreshStatus"),
     copySummary: document.getElementById("copySummary"),
     newSession: document.getElementById("newSession"),
-    actionFeedback: document.getElementById("actionFeedback")
+    actionFeedback: document.getElementById("actionFeedback"),
+    footerNote: document.getElementById("footerNote")
   };
 
   function pad(value) {
@@ -70,6 +113,7 @@
   }
 
   let session = loadSession();
+  let isSending = false;
 
   function formatTime(date) {
     return date.toLocaleTimeString([], {
@@ -104,6 +148,75 @@
 
   function setFeedback(message) {
     elements.actionFeedback.textContent = message;
+  }
+
+  function parseErrorMessage(payload, fallback) {
+    if (payload && typeof payload.error === "string" && payload.error.trim()) {
+      return payload.error.trim();
+    }
+    return fallback;
+  }
+
+  function errorMessage(error, fallback) {
+    if (error && typeof error.message === "string" && error.message.trim()) {
+      return error.message.trim();
+    }
+    return fallback;
+  }
+
+  async function fetchJson(url, options, timeoutMs) {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timeoutId = controller
+      ? window.setTimeout(function () {
+          controller.abort();
+        }, timeoutMs)
+      : null;
+    const requestOptions = Object.assign({}, options || {});
+    if (controller) {
+      requestOptions.signal = controller.signal;
+    }
+
+    try {
+      const response = await fetch(url, requestOptions);
+      const text = await response.text();
+      let payload = null;
+      if (text) {
+        try {
+          payload = JSON.parse(text);
+        } catch (error) {
+          payload = { raw: text };
+        }
+      }
+      return { response: response, payload: payload };
+    } catch (error) {
+      if (error && error.name === "AbortError") {
+        throw new Error("Request timed out.");
+      }
+      throw error;
+    } finally {
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+      }
+    }
+  }
+
+  function applyLiveMode() {
+    if (!liveMode) {
+      return;
+    }
+    elements.connectionBadge.textContent = "Live";
+    elements.assistantHeading.textContent = "Assistant";
+    elements.cardNote.textContent = "This assistant is connected to the live Hulk-Smash backend.";
+    elements.messageInput.placeholder = "Write a message for the live assistant...";
+    elements.sendButton.textContent = "Send";
+    elements.messageHint.textContent = "Messages are sent to the live Hulk-Smash backend.";
+    elements.footerNote.textContent = "Static interface on GitHub Pages. Connected to the live Hulk-Smash backend.";
+  }
+
+  function setSending(sending) {
+    isSending = sending;
+    elements.sendButton.disabled = sending;
+    elements.sendButton.textContent = sending ? "Sending..." : liveMode ? "Send" : "Send preview";
   }
 
   function updateClock() {
@@ -144,6 +257,18 @@
   }
 
   function addWelcomeMessages() {
+    if (liveMode) {
+      appendMessage(
+        "assistant",
+        "Connected to the live Hulk-Smash backend. Send a message to start a conversation."
+      );
+      appendMessage(
+        "assistant",
+        "Replies come from the live server and are kept in its bounded in-memory history."
+      );
+      return;
+    }
+
     appendMessage(
       "assistant",
       "Welcome to the Hulk-Smash preview. This page is live, and the controls here work locally in your browser."
@@ -165,13 +290,14 @@
     updateSessionInfo();
     clearMessages();
     addWelcomeMessages();
-    setFeedback("Started a new local session.");
+    setFeedback(liveMode ? "Started a new live session." : "Started a new local session.");
   }
 
   function copySummary() {
     const summary = [
       APP_NAME + " " + APP_VERSION,
-      "Status: Online",
+      "Status: " + elements.statusText.textContent,
+      "Backend: " + (liveMode ? apiBaseUrl : "Local preview"),
       "Session ID: " + session.id,
       "Started: " + formatDateTime(session.startedAt),
       "Elapsed: " + formatElapsed(Date.now() - session.startedAt),
@@ -206,11 +332,51 @@
     }
   }
 
+  async function checkLiveHealth() {
+    try {
+      const result = await fetchJson(
+        apiBaseUrl + "/health",
+        {
+          headers: {
+            Accept: "application/json"
+          }
+        },
+        10000
+      );
+      const response = result.response;
+      const payload = result.payload;
+      if (!response.ok) {
+        throw new Error(parseErrorMessage(payload, "Server returned HTTP " + response.status + "."));
+      }
+      if (!payload || payload.status !== "ok") {
+        throw new Error("Server health check did not return status ok.");
+      }
+      const service = typeof payload.service === "string" ? payload.service : "hulk-server";
+      const version = typeof payload.version === "string" ? " " + payload.version : "";
+      setStatus("Online", false);
+      elements.lastChecked.textContent = formatTime(new Date());
+      setFeedback("Live server healthy: " + service + version + ".");
+    } catch (error) {
+      const detail = errorMessage(error, "Network request failed.");
+      setStatus("Offline", false);
+      elements.lastChecked.textContent = formatTime(new Date());
+      setFeedback("Live server check failed: " + detail);
+    } finally {
+      elements.refreshStatus.disabled = false;
+    }
+  }
+
   function refreshStatus() {
     setStatus("Checking", true);
     elements.refreshStatus.disabled = true;
-    setFeedback("Checking local preview status...");
 
+    if (liveMode) {
+      setFeedback("Checking live server health...");
+      checkLiveHealth();
+      return;
+    }
+
+    setFeedback("Checking local preview status...");
     window.setTimeout(function () {
       setStatus("Online", false);
       elements.lastChecked.textContent = formatTime(new Date());
@@ -219,11 +385,85 @@
     }, 450);
   }
 
+  function sendLiveMessage(message) {
+    const requestSessionId = session.id;
+    setSending(true);
+    elements.messageHint.textContent = "Sending to the live server...";
+
+    fetchJson(
+      apiBaseUrl + "/api/chat",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json"
+        },
+        body: JSON.stringify({
+          session_id: requestSessionId,
+          message: message
+        })
+      },
+      20000
+    )
+      .then(function (result) {
+        if (requestSessionId !== session.id) {
+          return;
+        }
+        const response = result.response;
+        const payload = result.payload;
+        if (!response.ok) {
+          throw new Error(parseErrorMessage(payload, "Server returned HTTP " + response.status + "."));
+        }
+        if (!payload || typeof payload.reply !== "string" || !payload.reply.trim()) {
+          throw new Error("Server returned an unexpected response.");
+        }
+
+        appendMessage("assistant", payload.reply);
+        if (typeof payload.history_count === "number") {
+          elements.messageHint.textContent =
+            "Live server replied. History count: " + payload.history_count + ".";
+        } else {
+          elements.messageHint.textContent = "Live server replied.";
+        }
+        setStatus("Online", false);
+        elements.lastChecked.textContent = formatTime(new Date());
+        setFeedback("Live server round-trip succeeded.");
+      })
+      .catch(function (error) {
+        if (requestSessionId !== session.id) {
+          return;
+        }
+        const detail = errorMessage(error, "Network request failed.");
+        appendMessage("assistant", "Live server error: " + detail);
+        elements.messageHint.textContent = "Could not reach the live server at " + apiBaseUrl + ".";
+        setStatus("Offline", false);
+        elements.lastChecked.textContent = formatTime(new Date());
+        setFeedback("Live server request failed: " + detail);
+      })
+      .finally(function () {
+        setSending(false);
+        if (requestSessionId === session.id) {
+          elements.messageInput.focus();
+        }
+      });
+  }
+
   elements.messageForm.addEventListener("submit", function (event) {
     event.preventDefault();
+    if (isSending) {
+      return;
+    }
     const message = elements.messageInput.value.trim();
     if (!message) {
       elements.messageInput.focus();
+      return;
+    }
+
+    if (liveMode) {
+      appendMessage("user", message);
+      elements.messageInput.value = "";
+      elements.messageInput.focus();
+      sendLiveMessage(message);
       return;
     }
 
@@ -252,6 +492,10 @@
 
   elements.lastChecked.textContent = formatTime(new Date());
   updateSessionInfo();
+  applyLiveMode();
   addWelcomeMessages();
+  if (liveMode) {
+    refreshStatus();
+  }
   window.setInterval(updateClock, 1000);
 })();

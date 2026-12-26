@@ -1,0 +1,21 @@
+[package]
+name = "hulk-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Minimal backend API server for Hulk-Smash"
+publish = false
+
+[workspace]
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
