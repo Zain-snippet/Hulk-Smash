@@ -617,6 +617,8 @@ pub(crate) enum BridgeMessage {
     Sent { text: String },
     Error { message: String },
     SetAppOpacity { value: f64 },
+    HideWindow,
+    ToggleSize,
     Unknown,
 }
 
@@ -660,6 +662,8 @@ pub(crate) fn parse_bridge_message(json: &str) -> BridgeMessage {
             Some(value) if value.is_finite() => BridgeMessage::SetAppOpacity { value },
             _ => BridgeMessage::Unknown,
         },
+        Some("hide_window") => BridgeMessage::HideWindow,
+        Some("toggle_size") => BridgeMessage::ToggleSize,
         _ => BridgeMessage::Unknown,
     }
 }
@@ -690,6 +694,12 @@ fn handle_bridge_message(json: &str) {
         }
         BridgeMessage::SetAppOpacity { value } => {
             super::apply_overlay_opacity(value);
+        }
+        BridgeMessage::HideWindow => {
+            super::hide_overlay();
+        }
+        BridgeMessage::ToggleSize => {
+            super::toggle_overlay_size();
         }
         BridgeMessage::Unknown => {}
     }
@@ -804,6 +814,50 @@ pub(crate) fn request_read() -> bool {
 #[allow(dead_code)]
 pub(crate) fn request_focus() -> bool {
     execute_bridge_js(&js_request_focus())
+}
+
+/// Moves keyboard focus to the WebView2 controller so typed input reaches the
+/// embedded page after the overlay is brought to the foreground.
+pub(crate) fn focus_controller() -> bool {
+    let controller = WEBVIEW_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|state| state.controller.clone())
+    });
+    let Some(controller) = controller else {
+        return false;
+    };
+    unsafe {
+        controller
+            .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+            .is_ok()
+    }
+}
+
+/// Dispatches the page's chat-focus event and directly focuses the active chat
+/// composer input so `Ctrl+Shift+B` lets the user start typing immediately.
+pub(crate) fn js_focus_chat() -> String {
+    r#"(function () {
+  window.dispatchEvent(new CustomEvent('hulk-focus-chat'));
+  var candidates = [
+    document.getElementById('userMessageInput'),
+    document.getElementById('adminMessageInput')
+  ];
+  for (var i = 0; i < candidates.length; i++) {
+    var el = candidates[i];
+    if (el && !el.disabled && el.getClientRects().length > 0) {
+      try { el.scrollIntoView({ block: 'nearest' }); } catch (error) {}
+      el.focus();
+      return true;
+    }
+  }
+  return false;
+})();"#
+        .to_owned()
+}
+
+pub(crate) fn focus_chat_input() -> bool {
+    execute_bridge_js(&js_focus_chat())
 }
 
 #[allow(dead_code)]
@@ -1206,6 +1260,10 @@ mod tests {
         assert!(js_request_read().contains(".reportRead();"));
         assert!(js_request_focus().contains(".focus();"));
         assert!(js_scroll_page(-240).contains(".scroll(-240);"));
+        let chat_focus = js_focus_chat();
+        assert!(chat_focus.contains("hulk-focus-chat"));
+        assert!(chat_focus.contains("scrollIntoView"));
+        assert!(chat_focus.contains(".focus();"));
     }
 
     #[test]
@@ -1263,6 +1321,14 @@ mod tests {
         assert_eq!(
             parse_bridge_message(r#"{"type":"set_app_opacity","value":"0.5"}"#),
             BridgeMessage::Unknown
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"hide_window"}"#),
+            BridgeMessage::HideWindow
+        );
+        assert_eq!(
+            parse_bridge_message(r#""{\"type\":\"toggle_size\"}""#),
+            BridgeMessage::ToggleSize
         );
         assert_eq!(parse_bridge_message("not json"), BridgeMessage::Unknown);
         assert_eq!(

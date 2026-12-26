@@ -127,6 +127,9 @@
     addUserHint: document.getElementById("addUserHint"),
     adminSyncNote: document.getElementById("adminSyncNote"),
 
+    toggleSizeButton: document.getElementById("toggleSizeButton"),
+    hideWindowButton: document.getElementById("hideWindowButton"),
+
     footerNote: document.getElementById("footerNote")
   };
 
@@ -409,6 +412,14 @@
     return result.payload;
   }
 
+  function sendNativeMessage(message) {
+    try {
+      window.chrome?.webview?.postMessage?.(message);
+    } catch (error) {
+      // Running in a regular browser tab without the native bridge.
+    }
+  }
+
   function setOpacityVars(appValue, chatValue) {
     const appOpacity = clampOpacity(appValue, 1);
     const chatOpacity = clampOpacity(chatValue, 1);
@@ -416,7 +427,7 @@
     document.documentElement.style.setProperty("--chat-opacity", String(chatOpacity));
     if (appOpacity !== lastNativeAppOpacity) {
       lastNativeAppOpacity = appOpacity;
-      window.chrome?.webview?.postMessage?.({ type: "set_app_opacity", value: appOpacity });
+      sendNativeMessage({ type: "set_app_opacity", value: appOpacity });
     }
   }
 
@@ -1005,6 +1016,7 @@
     elements.editPassword.value = "";
     elements.loginPassword.value = "";
     elements.remoteOpacityCard.hidden = true;
+    elements.toggleSizeButton.hidden = true;
     setHint(elements.ownOpacityHint, "", "");
     setHint(elements.remoteOpacityHint, "", "");
     setHint(elements.userMessageHint, "", "");
@@ -1019,6 +1031,7 @@
     elements.loginScreen.hidden = false;
     elements.logoutButton.hidden = true;
     elements.userChip.hidden = true;
+    elements.toggleSizeButton.hidden = true;
     setHint(elements.loginHint, message || "", tone || "");
   }
 
@@ -1043,6 +1056,7 @@
     const isAdmin = user.role === "admin";
     elements.adminView.hidden = !isAdmin;
     elements.userView.hidden = isAdmin;
+    elements.toggleSizeButton.hidden = !isAdmin;
     resetThread();
     threadFetchKey = "";
 
@@ -1743,9 +1757,35 @@
     }
   }
 
+  function focusChatInput() {
+    if (!currentUser) {
+      return;
+    }
+    const input =
+      currentUser.role === "admin"
+        ? elements.adminMessageInput
+        : elements.userMessageInput;
+    if (!input || input.disabled) {
+      return;
+    }
+    try {
+      input.scrollIntoView({ block: "nearest" });
+    } catch (error) {
+      // Ignore scrollIntoView support issues.
+    }
+    input.focus();
+  }
+
   function bindEvents() {
     elements.loginForm.addEventListener("submit", handleLoginSubmit);
     elements.logoutButton.addEventListener("click", handleLogout);
+    elements.hideWindowButton.addEventListener("click", function () {
+      sendNativeMessage({ type: "hide_window" });
+    });
+    elements.toggleSizeButton.addEventListener("click", function () {
+      sendNativeMessage({ type: "toggle_size" });
+    });
+    window.addEventListener("hulk-focus-chat", focusChatInput);
 
     elements.ownAppOpacity.addEventListener("pointerdown", function () {
       ownDragging = true;

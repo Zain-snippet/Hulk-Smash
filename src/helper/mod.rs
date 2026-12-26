@@ -45,9 +45,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IDYES,
     IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, LoadIconW, MB_ICONQUESTION,
     MB_SETFOREGROUND, MB_YESNO, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
+    RegisterClassExW, RegisterWindowMessageW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
     WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
@@ -267,6 +268,7 @@ struct UiState {
     tray_icon: windows::Win32::UI::WindowsAndMessaging::HICON,
     tray_added: bool,
     overlay_visible: bool,
+    overlay_expanded: bool,
     overlay_alpha: u8,
     timer_active: bool,
     registered_control_message: u32,
@@ -505,6 +507,7 @@ fn run_helper() -> Result<(), String> {
             tray_icon: icon,
             tray_added,
             overlay_visible: false,
+            overlay_expanded: false,
             overlay_alpha: 255,
             timer_active: false,
             registered_control_message,
@@ -671,7 +674,9 @@ fn register_hotkeys(control: HWND) {
             Ok(()) => {
                 with_state(|state| state.hotkeys.push(id));
             }
-            Err(_) => record_diagnostic(shared::DIAG_EVENT_HOTKEY_FAILED),
+            Err(_) => {
+                record_diagnostic_with_detail(shared::DIAG_EVENT_HOTKEY_FAILED, &format!("id={id}"))
+            }
         }
     }
 }
@@ -755,16 +760,16 @@ fn focus_overlay(overlay: HWND) {
 
 fn focus_input_bridge() {
     record_diagnostic(shared::DIAG_EVENT_CTRL_SHIFT_B);
-    if !with_state(|state| state.overlay_visible).unwrap_or(false) {
-        set_overlay_visible(true);
-        return;
-    }
     let Some(overlay) = with_state(|state| state.overlay) else {
         return;
     };
+    if !with_state(|state| state.overlay_visible).unwrap_or(false) {
+        set_overlay_visible(true);
+    }
     focus_overlay(overlay);
     input::set_overlay_active(true, overlay);
-    let _ = webview::request_focus();
+    let _ = webview::focus_controller();
+    let _ = webview::focus_chat_input();
 }
 
 fn show_and_focus_overlay() {
@@ -884,30 +889,54 @@ fn compute_overlay_bounds(work: RECT, dpi: u32) -> RECT {
     }
 }
 
-fn place_overlay(overlay: HWND) {
+fn compute_overlay_bounds_for_mode(work: RECT, dpi: u32, expanded: bool) -> RECT {
+    if expanded {
+        work
+    } else {
+        compute_overlay_bounds(work, dpi)
+    }
+}
+
+fn overlay_work_area(overlay: HWND) -> Option<RECT> {
     let monitor = unsafe { MonitorFromWindow(overlay, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    let monitor_ok = unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() };
-    if !monitor_ok {
+    if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
+        return Some(info.rcWork);
+    }
+    let mut work = RECT::default();
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&mut work as *mut RECT).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    result.ok().map(|()| work)
+}
+
+fn place_overlay(overlay: HWND) {
+    let Some(work) = overlay_work_area(overlay) else {
         record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
         return;
-    }
+    };
     let dpi = match unsafe { GetDpiForWindow(overlay) } {
         0 => OVERLAY_BASE_DPI,
         dpi => dpi,
     };
-    let bounds = compute_overlay_bounds(info.rcWork, dpi);
+    let expanded = with_state(|state| state.overlay_expanded).unwrap_or(false);
+    let bounds = compute_overlay_bounds_for_mode(work, dpi, expanded);
     let result = unsafe {
         SetWindowPos(
             overlay,
             Some(HWND_TOPMOST),
             bounds.left,
             bounds.top,
-            bounds.right - bounds.left,
-            bounds.bottom - bounds.top,
+            (bounds.right - bounds.left).max(1),
+            (bounds.bottom - bounds.top).max(1),
             SWP_NOACTIVATE,
         )
     };
@@ -915,6 +944,29 @@ fn place_overlay(overlay: HWND) {
         record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
     } else {
         webview::sync_bounds(overlay);
+    }
+}
+
+/// Toggles the overlay between its compact half-screen placement and the full
+/// monitor work area while preserving topmost and capture-exclusion styles.
+pub(crate) fn toggle_overlay_size() {
+    let Some((overlay, expanded)) = with_state(|state| {
+        state.overlay_expanded = !state.overlay_expanded;
+        (state.overlay, state.overlay_expanded)
+    }) else {
+        return;
+    };
+    if overlay.0.is_null() {
+        return;
+    }
+    place_overlay(overlay);
+    apply_layered_window_attributes(overlay);
+    apply_capture_affinity(overlay);
+    webview::sync_bounds(overlay);
+    if expanded {
+        check_overlay_placement(overlay);
+        check_zorder(overlay);
+        check_capture_affinity(overlay);
     }
 }
 
@@ -991,21 +1043,22 @@ fn apply_layered_window_attributes(overlay: HWND) -> bool {
     apply_layered_window_attributes_with_alpha(overlay, alpha)
 }
 
-/// Applies the live app-opacity value sent from the overlay page through the
-/// WebView2 bridge (`{"type":"set_app_opacity","value":0.2..1.0}`).
+/// Handles the live app-opacity value sent from the overlay page through the
+/// WebView2 bridge (`{"type":"set_app_opacity","value":0.2..1.0}`). App
+/// opacity is rendered with CSS backgrounds in the page, so the native host
+/// stays fully opaque and the chat surface is never faded by `LWA_ALPHA`.
 pub(crate) fn apply_overlay_opacity(value: f64) {
     if !value.is_finite() {
         return;
     }
-    let value = value.clamp(0.2, 1.0);
-    let alpha = (value * 255.0).round() as u8;
+    let _clamped = value.clamp(0.2, 1.0);
     let Some(overlay) = with_state(|state| {
-        state.overlay_alpha = alpha;
+        state.overlay_alpha = 255;
         state.overlay
     }) else {
         return;
     };
-    let _ = apply_layered_window_attributes_with_alpha(overlay, alpha);
+    let _ = apply_layered_window_attributes_with_alpha(overlay, 255);
 }
 
 fn apply_layered_window_attributes_with_alpha(overlay: HWND, alpha: u8) -> bool {
@@ -1844,6 +1897,14 @@ mod tests {
         assert_eq!(bounds.bottom - bounds.top, expected_height);
         assert!(expected_width >= 420);
         assert!(expected_height >= 560);
+
+        let expanded = compute_overlay_bounds_for_mode(work, 96, true);
+        assert_eq!(expanded.left, work.left);
+        assert_eq!(expanded.top, work.top);
+        assert_eq!(expanded.right, work.right);
+        assert_eq!(expanded.bottom, work.bottom);
+        assert!(rect_inside(expanded, work));
+        assert_eq!(compute_overlay_bounds_for_mode(work, 96, false), bounds);
 
         let hidpi_work = RECT {
             left: 0,
