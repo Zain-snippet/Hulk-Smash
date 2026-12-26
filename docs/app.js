@@ -4,6 +4,7 @@
   const STORAGE_KEY = "hulk-smash-session-v1";
   const APP_NAME = "Hulk-Smash";
   const APP_VERSION = "v0.1.0";
+  const API_BASE_URL = "https://hulk-smash-production.up.railway.app";
 
   function normalizeApiBaseUrl(value) {
     const candidate = String(value || "").trim().replace(/\/+$/, "");

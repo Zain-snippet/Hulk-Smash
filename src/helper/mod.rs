@@ -1633,7 +1633,10 @@ mod tests {
     fn overlay_defaults_are_420x560_draggable_and_topmost_toolwindow() {
         assert_eq!(shared::OVERLAY_WIDTH, 420);
         assert_eq!(shared::OVERLAY_HEIGHT, 560);
-        assert_eq!(shared::SERVICE_BASE_URL, "https://api.hulk-smash.invalid");
+        assert_eq!(
+            shared::SERVICE_BASE_URL,
+            "https://hulk-smash-production.up.railway.app"
+        );
         assert_eq!(
             shared::ASSISTANT_URL,
             "https://zain-snippet.github.io/Hulk-Smash/"
