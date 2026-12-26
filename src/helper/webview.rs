@@ -36,7 +36,7 @@ use windows::core::{BOOL, HRESULT, Interface, PCSTR, PCWSTR, PWSTR};
 
 use crate::shared;
 
-use super::record_diagnostic;
+use super::{WindowRole, record_diagnostic};
 
 /// Test-only environment switch that suppresses the interactive WebView2
 /// download prompt while exercising helper lifecycle behavior.
@@ -79,25 +79,61 @@ impl Drop for Loader {
     }
 }
 
+/// Minimal WebView2 host state for one native window (app shell or chat).
+struct WebViewWindow {
+    controller: ICoreWebView2Controller,
+    webview: ICoreWebView2,
+    hwnd: HWND,
+    assistant_navigated: bool,
+}
+
+impl Drop for WebViewWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.controller.Close();
+        }
+    }
+}
+
 struct WebViewState {
     // Fields are taken explicitly in `Drop` so COM interface references are
     // released before the loader module is unloaded.
     loader: Option<Loader>,
-    controller: Option<ICoreWebView2Controller>,
-    webview: Option<ICoreWebView2>,
-    overlay: HWND,
-    assistant_navigated: bool,
+    environment: Option<ICoreWebView2Environment>,
+    app: Option<WebViewWindow>,
+    chat: Option<WebViewWindow>,
+}
+
+impl WebViewState {
+    fn window(&self, role: WindowRole) -> Option<&WebViewWindow> {
+        match role {
+            WindowRole::App => self.app.as_ref(),
+            WindowRole::Chat => self.chat.as_ref(),
+        }
+    }
+
+    fn window_mut(&mut self, role: WindowRole) -> Option<&mut WebViewWindow> {
+        match role {
+            WindowRole::App => self.app.as_mut(),
+            WindowRole::Chat => self.chat.as_mut(),
+        }
+    }
+
+    fn window_for_hwnd(&self, hwnd: HWND) -> Option<&WebViewWindow> {
+        [self.app.as_ref(), self.chat.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|window| window.hwnd == hwnd)
+    }
 }
 
 impl Drop for WebViewState {
     fn drop(&mut self) {
-        if let Some(controller) = self.controller.take() {
-            unsafe {
-                let _ = controller.Close();
-            }
-            drop(controller);
-        }
-        drop(self.webview.take());
+        // Close controllers before releasing the shared environment and the
+        // loader module that owns the WebView2 runtime exports.
+        drop(self.chat.take());
+        drop(self.app.take());
+        drop(self.environment.take());
         drop(self.loader.take());
     }
 }
@@ -271,13 +307,13 @@ fn configure_settings(webview: &ICoreWebView2) {
     }
 }
 
-fn attach_event_handlers(webview: &ICoreWebView2) -> Result<(), String> {
-    let message_handler = WebMessageReceivedEventHandler::create(Box::new(|_sender, args| {
+fn attach_event_handlers(webview: &ICoreWebView2, role: WindowRole) -> Result<(), String> {
+    let message_handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
         if let Some(args) = args {
             let mut json = PWSTR::null();
             if unsafe { args.WebMessageAsJson(&mut json) }.is_ok() && !json.is_null() {
                 let message = CoTaskMemPWSTR::from(json).to_string();
-                handle_bridge_message(&message);
+                handle_bridge_message(role, &message);
             }
         }
         Ok(())
@@ -398,10 +434,65 @@ fn mark_failed() {
     record_diagnostic(shared::DIAG_EVENT_WEBVIEW_START_FAILED);
 }
 
+/// Builds the assistant URL for a native host window. Window A loads the app
+/// shell only; Window B loads the chat thread and composer only. Both share the
+/// same origin and user-data folder so localStorage stays in sync.
+pub(crate) fn assistant_url_for_role(role: WindowRole) -> String {
+    format!("{}?mode={}", shared::ASSISTANT_URL, role.url_mode())
+}
+
+fn create_webview_window(
+    environment: &ICoreWebView2Environment,
+    hwnd: HWND,
+) -> Result<WebViewWindow, String> {
+    let controller = create_controller(environment, hwnd)?;
+    let webview = match unsafe { controller.CoreWebView2() } {
+        Ok(webview) => webview,
+        Err(error) => {
+            unsafe {
+                let _ = controller.Close();
+            }
+            return Err(format!("CoreWebView2 failed: {error}"));
+        }
+    };
+
+    let bounds = overlay_bounds(hwnd);
+    unsafe {
+        let _ = controller.SetBounds(bounds);
+        let _ = controller.SetIsVisible(true);
+        let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    }
+    configure_settings(&webview);
+
+    Ok(WebViewWindow {
+        controller,
+        webview,
+        hwnd,
+        assistant_navigated: false,
+    })
+}
+
+fn setup_webview_window(role: WindowRole) -> Result<(), String> {
+    let webview = WEBVIEW_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|state| state.window(role))
+            .map(|window| window.webview.clone())
+    });
+    let Some(webview) = webview else {
+        return Err(format!("missing WebView2 window for {role:?}"));
+    };
+    attach_event_handlers(&webview, role)?;
+    add_init_script(&webview, &bridge_bootstrap_js())?;
+    navigate_to_string(&webview, &readiness_page_html())
+}
+
 /// Locates/loads the deployed loader, checks the runtime, and creates the
-/// WebView2 controller hosted in the overlay. On missing loader/runtime the
-/// pending prompt is remembered and shown once the overlay is first opened.
-pub(crate) fn start(overlay: HWND, local_app_data: Option<&Path>) -> StartOutcome {
+/// two WebView2 controllers hosted in Window A (app shell) and Window B (chat
+/// companion) using one shared environment/user-data folder. On missing
+/// loader/runtime the pending prompt is remembered and shown once the overlay
+/// pair is first opened.
+pub(crate) fn start(app: HWND, chat: HWND, local_app_data: Option<&Path>) -> StartOutcome {
     if WEBVIEW_STATE.with(|cell| cell.borrow().is_some()) {
         return StartOutcome::Ready;
     }
@@ -425,19 +516,20 @@ pub(crate) fn start(overlay: HWND, local_app_data: Option<&Path>) -> StartOutcom
         return StartOutcome::MissingLoader;
     };
 
-    start_with_loader_path(overlay, &loader_path, local_app_data)
+    start_with_loader_path(app, chat, &loader_path, local_app_data)
 }
 
-/// True while a WebView2 controller owns the overlay client area.
+/// True while WebView2 controllers own the host window client areas.
 pub(crate) fn is_ready() -> bool {
     WEBVIEW_STATE.with(|cell| cell.borrow().is_some())
 }
 
-/// Starts the WebView2 assistant using an explicit loader DLL path. The
-/// production `start` resolves this path from the helper/install directory;
+/// Starts both WebView2 assistant windows using an explicit loader DLL path.
+/// The production `start` resolves this path from the helper/install directory;
 /// tests use the loader built by `webview2-com-sys`.
 fn start_with_loader_path(
-    overlay: HWND,
+    app: HWND,
+    chat: HWND,
     loader_path: &Path,
     local_app_data: Option<&Path>,
 ) -> StartOutcome {
@@ -481,44 +573,32 @@ fn start_with_loader_path(
             return StartOutcome::Failed;
         }
     };
-    let controller = match create_controller(&environment, overlay) {
-        Ok(controller) => controller,
+    let app_window = match create_webview_window(&environment, app) {
+        Ok(window) => window,
         Err(_) => {
             mark_failed();
             return StartOutcome::Failed;
         }
     };
-    let webview = match unsafe { controller.CoreWebView2() } {
-        Ok(webview) => webview,
+    let chat_window = match create_webview_window(&environment, chat) {
+        Ok(window) => window,
         Err(_) => {
-            unsafe {
-                let _ = controller.Close();
-            }
+            drop(app_window);
             mark_failed();
             return StartOutcome::Failed;
         }
     };
-
-    let bounds = overlay_bounds(overlay);
-    unsafe {
-        let _ = controller.SetBounds(bounds);
-        let _ = controller.SetIsVisible(true);
-        let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-    }
-    configure_settings(&webview);
 
     let state = WebViewState {
         loader: Some(loader),
-        controller: Some(controller),
-        webview: Some(webview.clone()),
-        overlay,
-        assistant_navigated: false,
+        environment: Some(environment),
+        app: Some(app_window),
+        chat: Some(chat_window),
     };
     WEBVIEW_STATE.with(|cell| *cell.borrow_mut() = Some(state));
 
-    let setup_result = attach_event_handlers(&webview)
-        .and_then(|()| add_init_script(&webview, &bridge_bootstrap_js()))
-        .and_then(|()| navigate_to_string(&webview, &readiness_page_html()));
+    let setup_result =
+        setup_webview_window(WindowRole::App).and_then(|()| setup_webview_window(WindowRole::Chat));
     if setup_result.is_err() {
         shutdown();
         mark_failed();
@@ -529,22 +609,18 @@ fn start_with_loader_path(
     StartOutcome::Ready
 }
 
-/// Updates the WebView2 child bounds to match the overlay client area.
-pub(crate) fn sync_bounds(overlay: HWND) {
-    let Some((controller, state_overlay)) = WEBVIEW_STATE.with(|cell| {
+/// Updates the WebView2 child bounds to match a host window's client area.
+pub(crate) fn sync_bounds(host: HWND) {
+    let controller = WEBVIEW_STATE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .map(|state| (state.controller.clone(), state.overlay))
-    }) else {
-        return;
-    };
+            .and_then(|state| state.window_for_hwnd(host))
+            .map(|window| window.controller.clone())
+    });
     let Some(controller) = controller else {
         return;
     };
-    if state_overlay != overlay {
-        return;
-    }
-    let bounds = overlay_bounds(overlay);
+    let bounds = overlay_bounds(host);
     unsafe {
         let _ = controller.SetBounds(bounds);
     }
@@ -622,6 +698,7 @@ pub(crate) enum BridgeMessage {
     Sent { text: String },
     Error { message: String },
     SetAppOpacity { value: f64 },
+    SetChatOpacity { value: f64 },
     HideWindow,
     ToggleSize,
     Unknown,
@@ -667,6 +744,10 @@ pub(crate) fn parse_bridge_message(json: &str) -> BridgeMessage {
             Some(value) if value.is_finite() => BridgeMessage::SetAppOpacity { value },
             _ => BridgeMessage::Unknown,
         },
+        Some("set_chat_opacity") => match object.get("value").and_then(serde_json::Value::as_f64) {
+            Some(value) if value.is_finite() => BridgeMessage::SetChatOpacity { value },
+            _ => BridgeMessage::Unknown,
+        },
         Some("hide_window") => BridgeMessage::HideWindow,
         Some("toggle_size") => BridgeMessage::ToggleSize,
         _ => BridgeMessage::Unknown,
@@ -680,14 +761,14 @@ fn string_field(value: Option<&serde_json::Value>) -> String {
         .to_owned()
 }
 
-fn handle_bridge_message(json: &str) {
+fn handle_bridge_message(role: WindowRole, json: &str) {
     match parse_bridge_message(json) {
         BridgeMessage::Ready { .. } => {
             record_diagnostic(shared::DIAG_EVENT_WEBVIEW_READY);
         }
         BridgeMessage::TypingCheck { ok: true, .. } => {
             record_diagnostic(shared::DIAG_EVENT_WEBVIEW_TYPING_CHECK_OK);
-            navigate_to_assistant_if_needed();
+            navigate_to_assistant_if_needed(role);
         }
         BridgeMessage::TypingCheck { ok: false, .. } => {
             record_diagnostic(shared::DIAG_EVENT_WEBVIEW_TYPING_CHECK_FAILED);
@@ -698,7 +779,10 @@ fn handle_bridge_message(json: &str) {
             record_diagnostic(shared::DIAG_EVENT_WEBVIEW_BRIDGE_ERROR);
         }
         BridgeMessage::SetAppOpacity { value } => {
-            super::apply_overlay_opacity(value);
+            super::apply_app_opacity(value);
+        }
+        BridgeMessage::SetChatOpacity { value } => {
+            super::apply_chat_opacity(value);
         }
         BridgeMessage::HideWindow => {
             super::hide_overlay();
@@ -710,30 +794,33 @@ fn handle_bridge_message(json: &str) {
     }
 }
 
-fn navigate_to_assistant_if_needed() {
+fn navigate_to_assistant_if_needed(role: WindowRole) {
     let webview = WEBVIEW_STATE.with(|cell| {
         let mut borrowed = cell.borrow_mut();
         let state = borrowed.as_mut()?;
-        if state.assistant_navigated {
+        let window = state.window_mut(role)?;
+        if window.assistant_navigated {
             return None;
         }
-        state.assistant_navigated = true;
-        state.webview.clone()
+        window.assistant_navigated = true;
+        Some(window.webview.clone())
     });
     let Some(webview) = webview else {
         return;
     };
-    match navigate_to_url(&webview, shared::ASSISTANT_URL) {
+    let url = assistant_url_for_role(role);
+    match navigate_to_url(&webview, &url) {
         Ok(()) => record_diagnostic(shared::DIAG_EVENT_WEBVIEW_ASSISTANT_NAVIGATION),
         Err(_) => record_diagnostic(shared::DIAG_EVENT_WEBVIEW_ASSISTANT_NAVIGATION_FAILED),
     }
 }
 
-fn execute_bridge_js(script: &str) -> bool {
+fn execute_bridge_js_for(role: WindowRole, script: &str) -> bool {
     let Some(webview) = WEBVIEW_STATE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .and_then(|state| state.webview.clone())
+            .and_then(|state| state.window(role))
+            .map(|window| window.webview.clone())
     }) else {
         return false;
     };
@@ -751,6 +838,10 @@ fn execute_bridge_js(script: &str) -> bool {
             false
         }
     }
+}
+
+fn execute_bridge_js(script: &str) -> bool {
+    execute_bridge_js_for(WindowRole::App, script)
 }
 
 fn json_js_string(text: &str) -> String {
@@ -821,13 +912,14 @@ pub(crate) fn request_focus() -> bool {
     execute_bridge_js(&js_request_focus())
 }
 
-/// Moves keyboard focus to the WebView2 controller so typed input reaches the
-/// embedded page after the overlay is brought to the foreground.
-pub(crate) fn focus_controller() -> bool {
+/// Moves keyboard focus to the requested WebView2 controller so typed input
+/// reaches the embedded page after a host window is brought to the foreground.
+pub(crate) fn focus_controller(role: WindowRole) -> bool {
     let controller = WEBVIEW_STATE.with(|cell| {
         cell.borrow()
             .as_ref()
-            .and_then(|state| state.controller.clone())
+            .and_then(|state| state.window(role))
+            .map(|window| window.controller.clone())
     });
     let Some(controller) = controller else {
         return false;
@@ -862,7 +954,7 @@ pub(crate) fn js_focus_chat() -> String {
 }
 
 pub(crate) fn focus_chat_input() -> bool {
-    execute_bridge_js(&js_focus_chat())
+    execute_bridge_js_for(WindowRole::Chat, &js_focus_chat())
 }
 
 #[allow(dead_code)]
@@ -1195,12 +1287,13 @@ mod tests {
         }
 
         let class = wide_string("STATIC");
-        let title = wide_string("Hulk-Smash WebView2 test host");
-        let overlay = unsafe {
+        let app_title = wide_string("Hulk-Smash WebView2 app test host");
+        let chat_title = wide_string("Hulk-Smash WebView2 chat test host");
+        let app = unsafe {
             CreateWindowExW(
                 windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
                 PCWSTR(class.as_ptr()),
-                PCWSTR(title.as_ptr()),
+                PCWSTR(app_title.as_ptr()),
                 WS_POPUP,
                 0,
                 0,
@@ -1212,8 +1305,31 @@ mod tests {
                 None,
             )
         };
-        let Ok(overlay) = overlay else {
+        let Ok(app) = app else {
             unsafe { CoUninitialize() };
+            return;
+        };
+        let chat = unsafe {
+            CreateWindowExW(
+                windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
+                PCWSTR(class.as_ptr()),
+                PCWSTR(chat_title.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                420,
+                560,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let Ok(chat) = chat else {
+            unsafe {
+                let _ = DestroyWindow(app);
+                CoUninitialize();
+            }
             return;
         };
 
@@ -1226,10 +1342,14 @@ mod tests {
                 .unwrap_or_default()
         );
         let local = std::env::temp_dir().join(unique);
-        let outcome = start_with_loader_path(overlay, &loader_path, Some(&local));
+        let outcome = start_with_loader_path(app, chat, &loader_path, Some(&local));
         if runtime_present {
             assert_eq!(outcome, StartOutcome::Ready);
-            assert!(WEBVIEW_STATE.with(|cell| cell.borrow().is_some()));
+            assert!(WEBVIEW_STATE.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .is_some_and(|state| state.app.is_some() && state.chat.is_some())
+            }));
             shutdown();
             assert!(WEBVIEW_STATE.with(|cell| cell.borrow().is_none()));
         } else {
@@ -1241,10 +1361,23 @@ mod tests {
         }
         shutdown();
         unsafe {
-            let _ = DestroyWindow(overlay);
+            let _ = DestroyWindow(app);
+            let _ = DestroyWindow(chat);
             CoUninitialize();
         }
         let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn assistant_urls_request_shell_and_chat_modes() {
+        assert_eq!(
+            assistant_url_for_role(WindowRole::App),
+            format!("{}?mode=shell", shared::ASSISTANT_URL)
+        );
+        assert_eq!(
+            assistant_url_for_role(WindowRole::Chat),
+            format!("{}?mode=chat", shared::ASSISTANT_URL)
+        );
     }
 
     #[test]
@@ -1325,6 +1458,22 @@ mod tests {
         );
         assert_eq!(
             parse_bridge_message(r#"{"type":"set_app_opacity","value":"0.5"}"#),
+            BridgeMessage::Unknown
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"set_chat_opacity","value":0.55}"#),
+            BridgeMessage::SetChatOpacity { value: 0.55 }
+        );
+        assert_eq!(
+            parse_bridge_message(r#""{\"type\":\"set_chat_opacity\",\"value\":0.4}""#),
+            BridgeMessage::SetChatOpacity { value: 0.4 }
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"set_chat_opacity"}"#),
+            BridgeMessage::Unknown
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"set_chat_opacity","value":"0.5"}"#),
             BridgeMessage::Unknown
         );
         assert_eq!(

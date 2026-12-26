@@ -227,6 +227,13 @@ pub const OVERLAY_WIDTH: i32 = 420;
 pub const OVERLAY_HEIGHT: i32 = 560;
 pub const OVERLAY_MARGIN: i32 = 24;
 
+/// Companion chat window (Window B) class, title, and bounded logical
+/// geometry. It is frameless and docked beside the app-shell overlay.
+pub const CHAT_WINDOW_CLASS: &str = "HulkSmashChat";
+pub const CHAT_WINDOW_TITLE: &str = "Hulk-Smash Chat";
+pub const CHAT_WIDTH: i32 = 380;
+pub const CHAT_WINDOW_GAP: i32 = 10;
+
 /// Helper status vocabulary used for the tray tooltip, diagnostics, and the
 /// overlay's status text. Hulk-Smash owns these strings; they map the observed
 /// status categories without reusing target branding.

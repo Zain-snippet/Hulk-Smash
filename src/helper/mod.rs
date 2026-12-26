@@ -51,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
     WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_QUERYENDSESSION,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOVE, WM_NULL, WM_PAINT, WM_QUERYENDSESSION,
     WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -74,18 +74,45 @@ const MAX_DIAGNOSTICS: usize = shared::DIAGNOSTIC_EVENT_LIMIT;
 const MAX_ZORDER_WINDOWS_SCANNED: usize = 8;
 const OVERLAY_BASE_DPI: u32 = 96;
 
-/// The overlay uses a standard caption so it can be dragged, plus a sizing
-/// frame so it can be resized. Tool-window/topmost ex-styles keep it floating
-/// above the workspace and out of the taskbar and Alt+Tab switcher. Layered
-/// style lets `SetLayeredWindowAttributes(..., LWA_ALPHA)` fade the entire
-/// overlay reliably on Windows 10 while capture exclusion keeps it out of
-/// screenshots.
+/// Identifies the two native host windows owned by the helper process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowRole {
+    /// Window A: app shell, header, sidebar, opacity and admin controls.
+    App,
+    /// Window B: frameless docked chat companion.
+    Chat,
+}
+
+impl WindowRole {
+    pub(crate) fn url_mode(self) -> &'static str {
+        match self {
+            WindowRole::App => "shell",
+            WindowRole::Chat => "chat",
+        }
+    }
+}
+
+/// Window A uses a standard caption so it can be dragged, plus a sizing frame
+/// so it can be resized. Tool-window/topmost ex-styles keep it floating above
+/// the workspace and out of the taskbar and Alt+Tab switcher. Layered style
+/// lets `SetLayeredWindowAttributes(..., LWA_ALPHA)` fade the entire window
+/// reliably on Windows 10 while capture exclusion keeps it out of screenshots.
 fn overlay_window_ex_style() -> WINDOW_EX_STYLE {
     WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED
 }
 
 fn overlay_window_style() -> WINDOW_STYLE {
     WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+}
+
+/// Window B is a frameless, topmost tool window with independent layered
+/// alpha and capture exclusion. It follows Window A's position and height.
+fn chat_window_ex_style() -> WINDOW_EX_STYLE {
+    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+}
+
+fn chat_window_style() -> WINDOW_STYLE {
+    WS_POPUP
 }
 
 /// The overlay classes register no background brush so Windows never paints an
@@ -265,11 +292,14 @@ fn control_message_is_stop(message: u32, registered_message: u32, wparam: usize)
 struct UiState {
     control: HWND,
     overlay: HWND,
+    chat: HWND,
     tray_icon: windows::Win32::UI::WindowsAndMessaging::HICON,
     tray_added: bool,
     overlay_visible: bool,
     overlay_expanded: bool,
     overlay_alpha: u8,
+    chat_alpha: u8,
+    placing_windows: bool,
     timer_active: bool,
     registered_control_message: u32,
     hotkeys: Vec<i32>,
@@ -339,10 +369,11 @@ pub(crate) fn set_status(status: &str) {
             state.tray_icon,
             state.tray_added,
             state.overlay,
+            state.chat,
             state.overlay_visible,
         )
     });
-    if let Some((control, icon, tray_added, overlay, overlay_visible)) = control {
+    if let Some((control, icon, tray_added, overlay, chat, overlay_visible)) = control {
         if tray_added {
             let mut data = tray_icon_data(control, icon, status);
             data.uFlags = NIF_TIP;
@@ -351,8 +382,13 @@ pub(crate) fn set_status(status: &str) {
             }
         }
         if overlay_visible {
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(overlay), None, true);
+            for window in [overlay, chat] {
+                if !window.0.is_null() {
+                    unsafe {
+                        let _ =
+                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, true);
+                    }
+                }
             }
         }
     }
@@ -478,10 +514,26 @@ fn run_helper() -> Result<(), String> {
         )
     }
     .map_err(|error| format!("creating overlay window failed: {error}"))?;
-    // Apply layered alpha right after creation; capture exclusion is applied
-    // after the window is actually shown in set_overlay_visible.
-    apply_layered_window_attributes(overlay);
-    place_overlay(overlay);
+
+    let chat_class = wide_string(shared::CHAT_WINDOW_CLASS);
+    let chat_title = wide_string(shared::CHAT_WINDOW_TITLE);
+    let chat = unsafe {
+        CreateWindowExW(
+            chat_window_ex_style(),
+            PCWSTR(chat_class.as_ptr()),
+            PCWSTR(chat_title.as_ptr()),
+            chat_window_style(),
+            0,
+            0,
+            shared::CHAT_WIDTH,
+            shared::OVERLAY_HEIGHT,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+    }
+    .map_err(|error| format!("creating chat window failed: {error}"))?;
 
     let registered_control_message = unsafe {
         RegisterWindowMessageW(PCWSTR(wide_string(shared::CONTROL_MESSAGE_NAME).as_ptr()))
@@ -504,11 +556,14 @@ fn run_helper() -> Result<(), String> {
         *cell.borrow_mut() = Some(UiState {
             control,
             overlay,
+            chat,
             tray_icon: icon,
             tray_added,
             overlay_visible: false,
             overlay_expanded: false,
             overlay_alpha: 255,
+            chat_alpha: 255,
+            placing_windows: false,
             timer_active: false,
             registered_control_message,
             hotkeys: Vec::new(),
@@ -518,6 +573,13 @@ fn run_helper() -> Result<(), String> {
             telemetry,
         });
     });
+
+    // Apply layered alpha and initial compact docking right after creation;
+    // capture exclusion is applied after the windows are actually shown in
+    // set_overlay_visible.
+    apply_layered_window_attributes(WindowRole::App, overlay);
+    apply_layered_window_attributes(WindowRole::Chat, chat);
+    place_windows();
 
     record_diagnostic(shared::DIAG_EVENT_MUTEX_ACQUIRED);
     record_diagnostic(shared::DIAG_EVENT_APP_LAUNCH);
@@ -530,7 +592,7 @@ fn run_helper() -> Result<(), String> {
     register_hotkeys(control);
     input::install_hook(control);
 
-    match webview::start(overlay, local_app_data.as_deref()) {
+    match webview::start(overlay, chat, local_app_data.as_deref()) {
         webview::StartOutcome::Ready => {}
         webview::StartOutcome::MissingLoader => {
             set_status(shared::STATUS_WEBVIEW2_LOADER_MISSING);
@@ -574,9 +636,10 @@ fn register_window_classes(
     let classes: [(
         &str,
         unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-    ); 2] = [
+    ); 3] = [
         (shared::CONTROL_WINDOW_CLASS, control_window_proc),
         (shared::OVERLAY_WINDOW_CLASS, overlay_window_proc),
+        (shared::CHAT_WINDOW_CLASS, chat_window_proc),
     ];
     for (class, wndproc) in classes {
         let class_wide = wide_string(class);
@@ -723,9 +786,11 @@ fn cleanup_after_loop() {
         }
         webview::shutdown();
         input::uninstall_hook();
-        if !state.overlay.0.is_null() {
-            unsafe {
-                let _ = DestroyWindow(state.overlay);
+        for window in [state.overlay, state.chat] {
+            if !window.0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(window);
+                }
             }
         }
     }
@@ -742,11 +807,11 @@ fn toggle_overlay() {
     set_overlay_visible(!currently_visible);
 }
 
-fn focus_overlay(overlay: HWND) {
+fn show_topmost_window(window: HWND) {
     unsafe {
-        let _ = ShowWindow(overlay, SW_SHOW);
+        let _ = ShowWindow(window, SW_SHOW);
         let _ = SetWindowPos(
-            overlay,
+            window,
             Some(HWND_TOPMOST),
             0,
             0,
@@ -754,21 +819,37 @@ fn focus_overlay(overlay: HWND) {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+    }
+}
+
+fn focus_overlay(overlay: HWND) {
+    show_topmost_window(overlay);
+    unsafe {
         let _ = SetForegroundWindow(overlay);
     }
 }
 
+fn app_and_chat_windows() -> Option<(HWND, HWND)> {
+    with_state(|state| {
+        (!state.overlay.0.is_null() && !state.chat.0.is_null())
+            .then_some((state.overlay, state.chat))
+    })
+    .flatten()
+}
+
 fn focus_input_bridge() {
     record_diagnostic(shared::DIAG_EVENT_CTRL_SHIFT_B);
-    let Some(overlay) = with_state(|state| state.overlay) else {
+    let Some((app, chat)) = app_and_chat_windows() else {
         return;
     };
     if !with_state(|state| state.overlay_visible).unwrap_or(false) {
         set_overlay_visible(true);
     }
-    focus_overlay(overlay);
-    input::set_overlay_active(true, overlay);
-    let _ = webview::focus_controller();
+    // Ctrl+Shift+B raises both windows but puts keyboard focus on the chat
+    // companion and its composer.
+    focus_overlay(chat);
+    input::set_overlay_windows_active(true, [app, chat]);
+    let _ = webview::focus_controller(WindowRole::Chat);
     let _ = webview::focus_chat_input();
 }
 
@@ -777,41 +858,60 @@ fn show_and_focus_overlay() {
         set_overlay_visible(true);
         return;
     }
-    let Some(overlay) = with_state(|state| state.overlay) else {
+    let Some((app, chat)) = app_and_chat_windows() else {
         return;
     };
-    focus_overlay(overlay);
-    input::set_overlay_active(true, overlay);
+    focus_overlay(app);
+    show_topmost_window(chat);
+    input::set_overlay_windows_active(true, [app, chat]);
+    let _ = webview::focus_controller(WindowRole::App);
     let _ = webview::request_focus();
 }
 
 fn set_overlay_visible(visible: bool) {
-    let Some((overlay, _control)) = with_state(|state| (state.overlay, state.control)) else {
+    let Some((overlay, chat, _control)) =
+        with_state(|state| (state.overlay, state.chat, state.control))
+    else {
         return;
     };
+    if overlay.0.is_null() || chat.0.is_null() {
+        return;
+    }
     if visible {
-        apply_layered_window_attributes(overlay);
-        focus_overlay(overlay);
-        apply_layered_window_attributes(overlay);
-        // Apply capture exclusion only after the host window is shown so DWM
+        place_windows();
+        apply_layered_window_attributes(WindowRole::App, overlay);
+        apply_layered_window_attributes(WindowRole::Chat, chat);
+        show_topmost_window(overlay);
+        show_topmost_window(chat);
+        unsafe {
+            let _ = SetForegroundWindow(overlay);
+        }
+        apply_layered_window_attributes(WindowRole::App, overlay);
+        apply_layered_window_attributes(WindowRole::Chat, chat);
+        // Apply capture exclusion only after each host window is shown so DWM
         // has a real layered surface to composite.
         apply_capture_affinity(overlay);
+        apply_capture_affinity(chat);
         with_state(|state| state.overlay_visible = true);
         record_diagnostic(shared::DIAG_EVENT_OVERLAY_SHOW);
-        check_overlay_placement(overlay);
-        check_zorder(overlay);
-        check_capture_affinity(overlay);
-        webview::sync_bounds(overlay);
+        for window in [overlay, chat] {
+            check_overlay_placement(window);
+            check_zorder(window);
+            check_capture_affinity(window);
+            webview::sync_bounds(window);
+        }
         webview::show_download_prompt_once();
+        let _ = webview::focus_controller(WindowRole::App);
         let _ = webview::request_focus();
-        input::set_overlay_active(true, overlay);
+        input::set_overlay_windows_active(true, [overlay, chat]);
     } else {
         unsafe {
             let _ = ShowWindow(overlay, SW_HIDE);
+            let _ = ShowWindow(chat, SW_HIDE);
         }
         with_state(|state| state.overlay_visible = false);
         record_diagnostic(shared::DIAG_EVENT_OVERLAY_HIDE);
-        input::set_overlay_active(false, overlay);
+        input::set_overlay_windows_active(false, [overlay, chat]);
     }
 }
 
@@ -889,11 +989,74 @@ fn compute_overlay_bounds(work: RECT, dpi: u32) -> RECT {
     }
 }
 
-fn compute_overlay_bounds_for_mode(work: RECT, dpi: u32, expanded: bool) -> RECT {
-    if expanded {
-        work
+/// Computes the companion window bounds docked beside Window A, matching its
+/// vertical position and height and staying inside the monitor work area.
+/// Prefers the left side (keeping Window A anchored at the right margin), then
+/// the right side, then an in-work-area fallback.
+fn compute_chat_bounds(app_bounds: RECT, work: RECT, dpi: u32) -> RECT {
+    let dpi = dpi.max(1);
+    let work_width = (work.right - work.left).max(1);
+    let work_height = (work.bottom - work.top).max(1);
+    let gap = overlay_scale(shared::CHAT_WINDOW_GAP, dpi).max(0);
+    let width = overlay_scale(shared::CHAT_WIDTH, dpi)
+        .max(1)
+        .min(work_width);
+    let app_height = (app_bounds.bottom - app_bounds.top).max(1);
+    let height = app_height.clamp(1, work_height);
+    let top = app_bounds
+        .top
+        .clamp(work.top, (work.bottom - height).max(work.top));
+
+    let left_of_app = app_bounds.left.saturating_sub(gap).saturating_sub(width);
+    let right_of_app = app_bounds.right.saturating_add(gap);
+    let left = if left_of_app >= work.left && left_of_app + width <= work.right {
+        left_of_app
+    } else if right_of_app >= work.left && right_of_app + width <= work.right {
+        right_of_app
     } else {
-        compute_overlay_bounds(work, dpi)
+        let margin = overlay_scale(shared::OVERLAY_MARGIN, dpi).max(0);
+        (work.right - margin - width)
+            .min(work.right - width)
+            .max(work.left)
+    };
+
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+/// Computes the app-shell and chat-companion bounds for compact (docked pair
+/// near the right work-area edge) or expanded (full work-area split) mode.
+fn compute_pair_bounds_for_mode(work: RECT, dpi: u32, expanded: bool) -> (RECT, RECT) {
+    if expanded {
+        let dpi = dpi.max(1);
+        let work_width = (work.right - work.left).max(1);
+        let gap = overlay_scale(shared::CHAT_WINDOW_GAP, dpi).max(0);
+        let max_chat_width = ((work_width - gap).max(1) / 2).max(1);
+        let chat_width = overlay_scale(shared::CHAT_WIDTH, dpi)
+            .max(1)
+            .min(max_chat_width);
+        let app_width = (work_width - chat_width - gap).max(1);
+        let app = RECT {
+            left: work.left,
+            top: work.top,
+            right: work.left + app_width,
+            bottom: work.bottom,
+        };
+        let chat = RECT {
+            left: (app.right + gap).min(work.right - chat_width),
+            top: work.top,
+            right: work.right,
+            bottom: work.bottom,
+        };
+        (app, chat)
+    } else {
+        let app = compute_overlay_bounds(work, dpi);
+        let chat = compute_chat_bounds(app, work, dpi);
+        (app, chat)
     }
 }
 
@@ -918,55 +1081,127 @@ fn overlay_work_area(overlay: HWND) -> Option<RECT> {
     result.ok().map(|()| work)
 }
 
-fn place_overlay(overlay: HWND) {
+fn window_dpi(window: HWND) -> u32 {
+    match unsafe { GetDpiForWindow(window) } {
+        0 => OVERLAY_BASE_DPI,
+        dpi => dpi,
+    }
+}
+
+/// Places both native windows for the current compact/expanded mode and keeps
+/// their WebView2 controllers sized to their client areas.
+fn place_windows() {
+    let Some((overlay, chat, expanded)) =
+        with_state(|state| (state.overlay, state.chat, state.overlay_expanded))
+    else {
+        return;
+    };
+    if overlay.0.is_null() || chat.0.is_null() {
+        return;
+    }
     let Some(work) = overlay_work_area(overlay) else {
         record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
         return;
     };
-    let dpi = match unsafe { GetDpiForWindow(overlay) } {
-        0 => OVERLAY_BASE_DPI,
-        dpi => dpi,
-    };
-    let expanded = with_state(|state| state.overlay_expanded).unwrap_or(false);
-    let bounds = compute_overlay_bounds_for_mode(work, dpi, expanded);
-    let result = unsafe {
+    let dpi = window_dpi(overlay);
+    let (app_bounds, chat_bounds) = compute_pair_bounds_for_mode(work, dpi, expanded);
+    with_state(|state| state.placing_windows = true);
+    let app_result = unsafe {
         SetWindowPos(
             overlay,
             Some(HWND_TOPMOST),
-            bounds.left,
-            bounds.top,
-            (bounds.right - bounds.left).max(1),
-            (bounds.bottom - bounds.top).max(1),
+            app_bounds.left,
+            app_bounds.top,
+            (app_bounds.right - app_bounds.left).max(1),
+            (app_bounds.bottom - app_bounds.top).max(1),
             SWP_NOACTIVATE,
         )
     };
-    if result.is_err() {
+    let chat_result = unsafe {
+        SetWindowPos(
+            chat,
+            Some(HWND_TOPMOST),
+            chat_bounds.left,
+            chat_bounds.top,
+            (chat_bounds.right - chat_bounds.left).max(1),
+            (chat_bounds.bottom - chat_bounds.top).max(1),
+            SWP_NOACTIVATE,
+        )
+    };
+    with_state(|state| state.placing_windows = false);
+    if app_result.is_err() || chat_result.is_err() {
         record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
     } else {
         webview::sync_bounds(overlay);
+        webview::sync_bounds(chat);
     }
 }
 
-/// Toggles the overlay between its compact half-screen placement and the full
-/// monitor work area while preserving topmost and capture-exclusion styles.
+/// Keeps Window B docked to Window A after the user moves or resizes Window A.
+fn reposition_chat_for_app(app: HWND) {
+    if with_state(|state| state.placing_windows).unwrap_or(false) {
+        return;
+    }
+    let Some(chat) =
+        with_state(|state| (state.overlay == app && !state.chat.0.is_null()).then_some(state.chat))
+            .flatten()
+    else {
+        return;
+    };
+    let Some(work) = overlay_work_area(app) else {
+        record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
+        return;
+    };
+    let mut app_bounds = RECT::default();
+    if unsafe { GetWindowRect(app, &mut app_bounds) }.is_err() {
+        record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
+        return;
+    }
+    let chat_bounds = compute_chat_bounds(app_bounds, work, window_dpi(app));
+    with_state(|state| state.placing_windows = true);
+    let result = unsafe {
+        SetWindowPos(
+            chat,
+            Some(HWND_TOPMOST),
+            chat_bounds.left,
+            chat_bounds.top,
+            (chat_bounds.right - chat_bounds.left).max(1),
+            (chat_bounds.bottom - chat_bounds.top).max(1),
+            SWP_NOACTIVATE,
+        )
+    };
+    with_state(|state| state.placing_windows = false);
+    if result.is_err() {
+        record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
+    } else {
+        webview::sync_bounds(chat);
+    }
+}
+
+/// Toggles both windows between compact docked placement and a full work-area
+/// split while preserving topmost and capture-exclusion styles.
 pub(crate) fn toggle_overlay_size() {
-    let Some((overlay, expanded)) = with_state(|state| {
+    let Some((overlay, chat, expanded)) = with_state(|state| {
         state.overlay_expanded = !state.overlay_expanded;
-        (state.overlay, state.overlay_expanded)
+        (state.overlay, state.chat, state.overlay_expanded)
     }) else {
         return;
     };
-    if overlay.0.is_null() {
+    if overlay.0.is_null() || chat.0.is_null() {
         return;
     }
-    place_overlay(overlay);
-    apply_layered_window_attributes(overlay);
-    apply_capture_affinity(overlay);
-    webview::sync_bounds(overlay);
+    place_windows();
+    for window in [overlay, chat] {
+        apply_layered_window_attributes_for_hwnd(window);
+        apply_capture_affinity(window);
+        webview::sync_bounds(window);
+    }
     if expanded {
-        check_overlay_placement(overlay);
-        check_zorder(overlay);
-        check_capture_affinity(overlay);
+        for window in [overlay, chat] {
+            check_overlay_placement(window);
+            check_zorder(window);
+            check_capture_affinity(window);
+        }
     }
 }
 
@@ -1033,38 +1268,84 @@ fn check_zorder(overlay: HWND) {
     });
 }
 
-/// Keeps the overlay host styled as a layered window using the stored
-/// `LWA_ALPHA` value. Capture exclusion is applied separately once the window
-/// is shown.
-fn apply_layered_window_attributes(overlay: HWND) -> bool {
-    let alpha = UI_STATE
-        .with(|cell| cell.borrow().as_ref().map(|state| state.overlay_alpha))
-        .unwrap_or(255);
-    apply_layered_window_attributes_with_alpha(overlay, alpha)
+fn window_role_for_hwnd(hwnd: HWND) -> Option<WindowRole> {
+    with_state(|state| {
+        if state.overlay == hwnd {
+            Some(WindowRole::App)
+        } else if state.chat == hwnd {
+            Some(WindowRole::Chat)
+        } else {
+            None
+        }
+    })
+    .flatten()
+}
+
+fn opacity_alpha_for_role(role: WindowRole) -> u8 {
+    UI_STATE
+        .with(|cell| {
+            cell.borrow().as_ref().map(|state| match role {
+                WindowRole::App => state.overlay_alpha,
+                WindowRole::Chat => state.chat_alpha,
+            })
+        })
+        .unwrap_or(255)
+}
+
+/// Keeps a host window styled as a layered window using its stored `LWA_ALPHA`
+/// value. Capture exclusion is applied separately once the window is shown.
+fn apply_layered_window_attributes(role: WindowRole, window: HWND) -> bool {
+    let alpha = opacity_alpha_for_role(role);
+    apply_layered_window_attributes_with_alpha(window, alpha)
+}
+
+fn apply_layered_window_attributes_for_hwnd(window: HWND) -> bool {
+    match window_role_for_hwnd(window) {
+        Some(role) => apply_layered_window_attributes(role, window),
+        None => false,
+    }
 }
 
 fn opacity_to_alpha(value: f64) -> u8 {
     (value.clamp(0.2, 1.0) * 255.0).round() as u8
 }
 
-/// Handles the live app-opacity value sent from the overlay page through the
-/// WebView2 bridge (`{"type":"set_app_opacity","value":0.2..1.0}`). Applies
-/// whole-window `LWA_ALPHA` directly so the entire overlay becomes see-through
-/// reliably on Windows 10.
-pub(crate) fn apply_overlay_opacity(value: f64) {
+fn apply_window_opacity(role: WindowRole, value: f64) {
     if !value.is_finite() {
         return;
     }
     let alpha = opacity_to_alpha(value);
-    let Some(overlay) = with_state(|state| {
-        state.overlay_alpha = alpha;
-        state.overlay
+    let Some(window) = with_state(|state| match role {
+        WindowRole::App => {
+            state.overlay_alpha = alpha;
+            state.overlay
+        }
+        WindowRole::Chat => {
+            state.chat_alpha = alpha;
+            state.chat
+        }
     }) else {
         return;
     };
-    unsafe {
-        let _ = SetLayeredWindowAttributes(overlay, COLORREF(0), alpha, LWA_ALPHA);
+    if window.0.is_null() {
+        return;
     }
+    unsafe {
+        let _ = SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
+
+/// Handles `set_app_opacity` for Window A (the app shell). Applies whole-window
+/// `LWA_ALPHA` directly so the entire shell becomes see-through reliably on
+/// Windows 10.
+pub(crate) fn apply_app_opacity(value: f64) {
+    apply_window_opacity(WindowRole::App, value);
+}
+
+/// Handles `set_chat_opacity` for Window B (the docked chat companion). Applies
+/// whole-window `LWA_ALPHA` independently from the app shell.
+pub(crate) fn apply_chat_opacity(value: f64) {
+    apply_window_opacity(WindowRole::Chat, value);
 }
 
 fn apply_layered_window_attributes_with_alpha(overlay: HWND, alpha: u8) -> bool {
@@ -1659,26 +1940,36 @@ unsafe extern "system" fn control_window_proc(
         WM_TIMER => {
             drain_worker_events(hwnd);
             if wparam.0 == DIAGNOSTICS_TIMER_ID {
-                if let Some(overlay) =
-                    with_state(|state| state.overlay_visible.then_some(state.overlay)).flatten()
+                if let Some((overlay, chat)) =
+                    with_state(|state| state.overlay_visible.then_some((state.overlay, state.chat)))
+                        .flatten()
                 {
-                    check_zorder(overlay);
-                    check_capture_affinity(overlay);
+                    for window in [overlay, chat] {
+                        if !window.0.is_null() {
+                            check_zorder(window);
+                            check_capture_affinity(window);
+                        }
+                    }
                 }
             }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
-            if let Some((overlay, visible)) =
-                with_state(|state| (state.overlay, state.overlay_visible))
+            if let Some((overlay, chat, visible)) =
+                with_state(|state| (state.overlay, state.chat, state.overlay_visible))
             {
-                place_overlay(overlay);
-                webview::sync_bounds(overlay);
-                if visible {
-                    apply_layered_window_attributes(overlay);
-                    apply_capture_affinity(overlay);
-                    check_overlay_placement(overlay);
-                    check_zorder(overlay);
+                place_windows();
+                for window in [overlay, chat] {
+                    if window.0.is_null() {
+                        continue;
+                    }
+                    webview::sync_bounds(window);
+                    if visible {
+                        apply_layered_window_attributes_for_hwnd(window);
+                        apply_capture_affinity(window);
+                        check_overlay_placement(window);
+                        check_zorder(window);
+                    }
                 }
             }
             LRESULT(0)
@@ -1695,9 +1986,14 @@ unsafe extern "system" fn control_window_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            if let Some((overlay, tray_added, timer_active)) = with_state(|state| {
+            if let Some((overlay, chat, tray_added, timer_active)) = with_state(|state| {
                 state.overlay_visible = false;
-                (state.overlay, state.tray_added, state.timer_active)
+                (
+                    state.overlay,
+                    state.chat,
+                    state.tray_added,
+                    state.timer_active,
+                )
             }) {
                 unregister_hotkeys(hwnd);
                 if timer_active {
@@ -1710,9 +2006,11 @@ unsafe extern "system" fn control_window_proc(
                 }
                 webview::shutdown();
                 input::uninstall_hook();
-                if !overlay.0.is_null() {
-                    unsafe {
-                        let _ = DestroyWindow(overlay);
+                for window in [overlay, chat] {
+                    if !window.0.is_null() {
+                        unsafe {
+                            let _ = DestroyWindow(window);
+                        }
                     }
                 }
             }
@@ -1733,6 +2031,25 @@ unsafe extern "system" fn overlay_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    unsafe { host_window_proc(hwnd, message, wparam, lparam) }
+}
+
+unsafe extern "system" fn chat_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { host_window_proc(hwnd, message, wparam, lparam) }
+}
+
+unsafe extern "system" fn host_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let role = window_role_for_hwnd(hwnd);
     match message {
         WM_PAINT => {
             paint_overlay(hwnd);
@@ -1756,8 +2073,11 @@ unsafe extern "system" fn overlay_window_proc(
             hide_overlay();
             LRESULT(0)
         }
-        WM_SIZE => {
+        WM_MOVE | WM_SIZE => {
             webview::sync_bounds(hwnd);
+            if role == Some(WindowRole::App) {
+                reposition_chat_for_app(hwnd);
+            }
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_DPICHANGED => {
@@ -1780,13 +2100,29 @@ unsafe extern "system" fn overlay_window_proc(
                 }
             }
             webview::sync_bounds(hwnd);
+            if role == Some(WindowRole::App) {
+                reposition_chat_for_app(hwnd);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
-            apply_layered_window_attributes(hwnd);
-            apply_capture_affinity(hwnd);
-            place_overlay(hwnd);
-            webview::sync_bounds(hwnd);
+            if role == Some(WindowRole::App) {
+                place_windows();
+                if let Some((overlay, chat, visible)) =
+                    with_state(|state| (state.overlay, state.chat, state.overlay_visible))
+                {
+                    for window in [overlay, chat] {
+                        if window.0.is_null() {
+                            continue;
+                        }
+                        apply_layered_window_attributes_for_hwnd(window);
+                        webview::sync_bounds(window);
+                        if visible {
+                            apply_capture_affinity(window);
+                        }
+                    }
+                }
+            }
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
@@ -1870,6 +2206,19 @@ mod tests {
     }
 
     #[test]
+    fn chat_window_is_frameless_layered_topmost_toolwindow() {
+        assert_eq!(shared::CHAT_WIDTH, 380);
+        assert_eq!(shared::CHAT_WINDOW_GAP, 10);
+        assert_eq!(chat_window_style().0, WS_POPUP.0);
+        let ex_style = chat_window_ex_style();
+        assert_ne!(ex_style.0 & WS_EX_TOPMOST.0, 0);
+        assert_ne!(ex_style.0 & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(ex_style.0 & WS_EX_LAYERED.0, 0);
+        assert_eq!(WindowRole::App.url_mode(), "shell");
+        assert_eq!(WindowRole::Chat.url_mode(), "chat");
+    }
+
+    #[test]
     fn control_stop_requires_stop_message_and_stop_wparam() {
         assert!(control_message_is_stop(
             shared::CONTROL_STOP_MESSAGE,
@@ -1913,13 +2262,34 @@ mod tests {
         assert!(expected_width >= 420);
         assert!(expected_height >= 560);
 
-        let expanded = compute_overlay_bounds_for_mode(work, 96, true);
-        assert_eq!(expanded.left, work.left);
-        assert_eq!(expanded.top, work.top);
-        assert_eq!(expanded.right, work.right);
-        assert_eq!(expanded.bottom, work.bottom);
-        assert!(rect_inside(expanded, work));
-        assert_eq!(compute_overlay_bounds_for_mode(work, 96, false), bounds);
+        let (expanded_app, expanded_chat) = compute_pair_bounds_for_mode(work, 96, true);
+        assert_eq!(expanded_app.left, work.left);
+        assert_eq!(expanded_app.top, work.top);
+        assert!(expanded_app.right < work.right);
+        assert_eq!(expanded_app.bottom, work.bottom);
+        assert_eq!(expanded_chat.top, work.top);
+        assert_eq!(expanded_chat.right, work.right);
+        assert_eq!(expanded_chat.bottom, work.bottom);
+        assert_eq!(
+            expanded_chat.left - expanded_app.right,
+            shared::CHAT_WINDOW_GAP
+        );
+        assert!(rect_inside(expanded_app, work));
+        assert!(rect_inside(expanded_chat, work));
+
+        let (compact_app, compact_chat) = compute_pair_bounds_for_mode(work, 96, false);
+        assert_eq!(compact_app, bounds);
+        assert!(rect_inside(compact_chat, work));
+        assert_eq!(compact_chat.top, compact_app.top);
+        assert_eq!(compact_chat.bottom, compact_app.bottom);
+        assert_eq!(
+            compact_app.left - compact_chat.right,
+            shared::CHAT_WINDOW_GAP
+        );
+        assert_eq!(
+            compact_chat.right - compact_chat.left,
+            overlay_scale(shared::CHAT_WIDTH, 96)
+        );
 
         let hidpi_work = RECT {
             left: 0,

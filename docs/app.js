@@ -2,12 +2,33 @@
   "use strict";
 
   const TOKEN_STORAGE_KEY = "hulk-smash-token-v1";
+  const SELECTED_PEER_STORAGE_KEY = "hulk-smash-selected-peer-v1";
   const APP_NAME = "Hulk-Smash";
   const APP_VERSION = "v0.1.0";
   const API_BASE_URL = "https://hulk-smash-production.up.railway.app";
   const POLL_INTERVAL_MS = 2000;
+  const SHARED_SYNC_INTERVAL_MS = 1000;
   const MIN_OPACITY = 0.2;
   const MAX_OPACITY = 1.0;
+
+  // Native two-window split: Window A loads ?mode=shell and Window B loads
+  // ?mode=chat. A normal browser tab without a mode query keeps the complete
+  // single-window page as a fallback.
+  const VIEW_MODE = (function () {
+    try {
+      return new URLSearchParams(window.location.search).get("mode") || "";
+    } catch (error) {
+      return "";
+    }
+  })();
+  const SHELL_ONLY = VIEW_MODE === "shell";
+  const CHAT_ONLY = VIEW_MODE === "chat";
+  const SPLIT_MODE = SHELL_ONLY || CHAT_ONLY;
+  if (SHELL_ONLY) {
+    document.body.classList.add("mode-shell");
+  } else if (CHAT_ONLY) {
+    document.body.classList.add("mode-chat");
+  }
 
   function normalizeApiBaseUrl(value) {
     const candidate = String(value || "").trim().replace(/\/+$/, "");
@@ -63,6 +84,8 @@
     loginPassword: document.getElementById("loginPassword"),
     loginButton: document.getElementById("loginButton"),
     loginHint: document.getElementById("loginHint"),
+    chatStandby: document.getElementById("chatStandby"),
+    chatStandbyNote: document.getElementById("chatStandbyNote"),
 
     appView: document.getElementById("appView"),
     ownOpacityCard: document.getElementById("ownOpacityCard"),
@@ -118,6 +141,7 @@
     remoteOpacityHint: document.getElementById("remoteOpacityHint"),
 
     usersCount: document.getElementById("usersCount"),
+    usersAdminActions: document.getElementById("usersAdminActions"),
     adminUserList: document.getElementById("adminUserList"),
     addUserForm: document.getElementById("addUserForm"),
     addDisplayName: document.getElementById("addDisplayName"),
@@ -164,6 +188,9 @@
 
   let adminUsersSignature = "";
   let lastNativeAppOpacity = null;
+  let lastNativeChatOpacity = null;
+  let restoreInFlight = false;
+  let lastRestoreAttemptAt = 0;
 
   function loadToken() {
     try {
@@ -184,6 +211,34 @@
   function clearStoredToken() {
     try {
       window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch (error) {
+      // Ignore storage errors.
+    }
+  }
+
+  function loadSelectedPeerId() {
+    try {
+      return window.localStorage.getItem(SELECTED_PEER_STORAGE_KEY) || "";
+    } catch (error) {
+      return "";
+    }
+  }
+
+  function saveSelectedPeerId(userId) {
+    try {
+      if (userId) {
+        window.localStorage.setItem(SELECTED_PEER_STORAGE_KEY, String(userId));
+      } else {
+        window.localStorage.removeItem(SELECTED_PEER_STORAGE_KEY);
+      }
+    } catch (error) {
+      // Selection sync is best-effort when storage is unavailable.
+    }
+  }
+
+  function clearStoredSelectedPeerId() {
+    try {
+      window.localStorage.removeItem(SELECTED_PEER_STORAGE_KEY);
     } catch (error) {
       // Ignore storage errors.
     }
@@ -420,15 +475,40 @@
     }
   }
 
+  function isNativeHost() {
+    return Boolean(
+      window.chrome &&
+        window.chrome.webview &&
+        typeof window.chrome.webview.postMessage === "function"
+    );
+  }
+
   function setOpacityVars(appValue, chatValue) {
     const appOpacity = clampOpacity(appValue, 1);
     const chatOpacity = clampOpacity(chatValue, 1);
-    // App opacity is applied natively via SetLayeredWindowAttributes LWA_ALPHA;
-    // only chat surfaces use a CSS opacity variable.
-    document.documentElement.style.setProperty("--chat-opacity", String(chatOpacity));
+    const nativeHost = isNativeHost();
+    // Both native windows use whole-window SetLayeredWindowAttributes LWA_ALPHA
+    // via set_app_opacity / set_chat_opacity. Keep CSS chat transparency only
+    // for the normal browser fallback where no native layered window exists.
+    document.documentElement.style.setProperty(
+      "--chat-opacity",
+      nativeHost ? "1" : String(chatOpacity)
+    );
+    if (CHAT_ONLY) {
+      // The companion window owns only the chat window alpha.
+      if (chatOpacity !== lastNativeChatOpacity) {
+        lastNativeChatOpacity = chatOpacity;
+        sendNativeMessage({ type: "set_chat_opacity", value: chatOpacity });
+      }
+      return;
+    }
     if (appOpacity !== lastNativeAppOpacity) {
       lastNativeAppOpacity = appOpacity;
       sendNativeMessage({ type: "set_app_opacity", value: appOpacity });
+    }
+    if (chatOpacity !== lastNativeChatOpacity) {
+      lastNativeChatOpacity = chatOpacity;
+      sendNativeMessage({ type: "set_chat_opacity", value: chatOpacity });
     }
   }
 
@@ -751,6 +831,7 @@
   function renderAdminChatHeader() {
     const peer = selectedPeer;
     const hasPeer = Boolean(peer);
+    elements.usersAdminActions.hidden = !hasPeer;
     elements.editUserButton.hidden = !hasPeer;
     elements.removeUserButton.hidden = !hasPeer;
     elements.editUserButton.disabled = removingUser;
@@ -761,7 +842,9 @@
 
     if (!hasPeer) {
       elements.adminChatHeading.textContent = "Direct messages";
-      elements.adminChatMeta.textContent = "Select a user to open their direct chat.";
+      elements.adminChatMeta.textContent = selectedPeerId
+        ? "Opening selected chat..."
+        : "Select a user to open their direct chat.";
       elements.editUserForm.hidden = true;
       return;
     }
@@ -794,6 +877,7 @@
     }
     const nextUsers = list.map(normalizeAdminUser).filter(Boolean);
     const previousPeer = selectedPeer;
+    const hadSelection = Boolean(selectedPeerId);
     if (selectedPeerId) {
       const found = nextUsers.find(function (user) {
         return user.id === selectedPeerId;
@@ -801,7 +885,11 @@
       if (!found) {
         selectedPeerId = null;
         selectedPeer = null;
+        if (SPLIT_MODE) {
+          clearStoredSelectedPeerId();
+        }
         resetThread();
+        threadFetchKey = "";
         elements.editUserForm.hidden = true;
         elements.adminMessageInput.value = "";
         setHint(elements.adminMessageHint, "Select a user to start chatting.", "");
@@ -822,24 +910,40 @@
     renderAdminChatHeader();
     renderRemoteOpacity();
     updateAdminComposer();
+    if (hadSelection && selectedPeerId && selectedPeer && !previousPeer) {
+      // Selection was restored from shared storage before the user list
+      // arrived (for example, Window B opening with an admin-selected peer).
+      setHint(
+        elements.adminMessageHint,
+        "Private chat with " + selectedPeer.display_name + ".",
+        ""
+      );
+      renderThread();
+      fetchThreadMessages();
+    }
     elements.adminSyncNote.textContent = "Updated " + formatClockTime(new Date());
   }
 
-  function selectAdminPeer(userId) {
+  function selectAdminPeer(userId, options) {
     const found = adminUsers.find(function (user) {
       return user.id === userId;
     });
     if (!found) {
       return;
     }
+    const persist = !options || options.persist !== false;
     if (selectedPeerId !== userId) {
       selectedPeerId = userId;
       removeConfirmPeerId = null;
       resetThread();
+      threadFetchKey = "";
       elements.editUserForm.hidden = true;
       elements.editPassword.value = "";
       setHint(elements.editUserHint, "", "");
       elements.adminMessageInput.value = "";
+    }
+    if (SPLIT_MODE && persist) {
+      saveSelectedPeerId(userId);
     }
     selectedPeer = found;
     setHint(elements.adminMessageHint, "Private chat with " + found.display_name + ".", "");
@@ -851,11 +955,16 @@
     fetchThreadMessages();
   }
 
-  function clearAdminSelection() {
+  function clearAdminSelection(options) {
+    const persist = !options || options.persist !== false;
     selectedPeerId = null;
     selectedPeer = null;
+    if (SPLIT_MODE && persist) {
+      clearStoredSelectedPeerId();
+    }
     removeConfirmPeerId = null;
     resetThread();
+    threadFetchKey = "";
     elements.editUserForm.hidden = true;
     elements.editPassword.value = "";
     elements.adminMessageInput.value = "";
@@ -867,6 +976,46 @@
     renderRemoteOpacity();
     updateAdminComposer();
     renderThread();
+  }
+
+  function syncAdminSelectionFromStorage() {
+    if (!SPLIT_MODE || !currentUser || currentUser.role !== "admin") {
+      return;
+    }
+    const stored = loadSelectedPeerId();
+    if ((stored || null) === selectedPeerId) {
+      return;
+    }
+    if (!stored) {
+      clearAdminSelection({ persist: false });
+      return;
+    }
+    selectedPeerId = stored;
+    selectedPeer = null;
+    removeConfirmPeerId = null;
+    resetThread();
+    threadFetchKey = "";
+    elements.editUserForm.hidden = true;
+    elements.editPassword.value = "";
+    setHint(elements.editUserHint, "", "");
+    elements.adminMessageInput.value = "";
+    const found = adminUsers.find(function (user) {
+      return user.id === stored;
+    });
+    if (found) {
+      selectAdminPeer(stored, { persist: false });
+      return;
+    }
+    renderAdminUsers();
+    renderAdminChatHeader();
+    renderRemoteOpacity();
+    updateAdminComposer();
+    renderThread();
+    if (liveMode && token) {
+      refreshAdminUsers().catch(function () {
+        // The next poll refreshes the user list.
+      });
+    }
   }
 
   async function fetchThreadMessages() {
@@ -988,6 +1137,9 @@
     }
     token = "";
     clearStoredToken();
+    if (SPLIT_MODE) {
+      clearStoredSelectedPeerId();
+    }
     currentUser = null;
     adminUsers = [];
     selectedPeerId = null;
@@ -1029,10 +1181,22 @@
 
   function showLoginScreen(message, tone) {
     elements.appView.hidden = true;
-    elements.loginScreen.hidden = false;
     elements.logoutButton.hidden = true;
     elements.userChip.hidden = true;
     elements.toggleSizeButton.hidden = true;
+    if (CHAT_ONLY) {
+      // Window B is the frameless chat companion; sign-in happens in
+      // Window A (?mode=shell), so show a standby notice instead of a form.
+      elements.loginScreen.hidden = true;
+      elements.chatStandby.hidden = false;
+      const note =
+        message || "Sign in from the Hulk-Smash window to start chatting.";
+      elements.chatStandbyNote.textContent = note;
+      setHint(elements.loginHint, "", "");
+      return;
+    }
+    elements.chatStandby.hidden = true;
+    elements.loginScreen.hidden = false;
     setHint(elements.loginHint, message || "", tone || "");
   }
 
@@ -1048,6 +1212,7 @@
   function enterApp(user) {
     currentUser = user;
     elements.loginScreen.hidden = true;
+    elements.chatStandby.hidden = true;
     elements.appView.hidden = false;
     elements.logoutButton.hidden = false;
     elements.logoutButton.disabled = false;
@@ -1064,7 +1229,7 @@
     if (isAdmin) {
       adminUsers = [];
       adminUsersSignature = "";
-      selectedPeerId = null;
+      selectedPeerId = (SPLIT_MODE ? loadSelectedPeerId() : "") || null;
       selectedPeer = null;
       elements.editUserForm.hidden = true;
       renderAdminUsers();
@@ -1082,26 +1247,72 @@
     startPolling();
   }
 
-  async function restoreSession() {
-    if (!liveMode || !token) {
+  function handleStorageEvent(event) {
+    if (!SPLIT_MODE || !event) {
       return;
     }
+    if (event.key === null || event.key === TOKEN_STORAGE_KEY) {
+      const storedToken = loadToken();
+      if (storedToken !== token) {
+        if (!storedToken) {
+          clearSessionState();
+          showLoginScreen("Signed out.", "");
+          setStatus("Signed out", false);
+        } else {
+          token = storedToken;
+          restoreSession();
+        }
+      }
+    }
+    if (event.key === null || event.key === SELECTED_PEER_STORAGE_KEY) {
+      syncAdminSelectionFromStorage();
+    }
+  }
+
+  async function restoreSession() {
+    if (!liveMode || !token || restoreInFlight) {
+      return;
+    }
+    const activeToken = token;
+    restoreInFlight = true;
     setStatus("Checking", true);
     try {
       const me = await fetchMe();
+      if (token !== activeToken) {
+        return;
+      }
       enterApp(me);
     } catch (error) {
-      clearSessionState();
+      if (token !== activeToken) {
+        return;
+      }
       if (error.status === 401) {
+        clearSessionState();
         showLoginScreen("Session expired. Please sign in again.", "error");
         setStatus("Signed out", false);
+      } else if (CHAT_ONLY) {
+        // Keep the shared login token intact; Window A owns sign-in and the
+        // chat companion retries once the network is reachable again.
+        showLoginScreen(
+          "Could not restore session: " + errorMessage(error, "network error"),
+          "error"
+        );
+        setStatus("Offline", false);
+        window.setTimeout(function () {
+          if (!currentUser && token && loadToken() === token) {
+            restoreSession();
+          }
+        }, 3000);
       } else {
+        clearSessionState();
         showLoginScreen(
           "Could not restore session: " + errorMessage(error, "network error"),
           "error"
         );
         setStatus("Offline", false);
       }
+    } finally {
+      restoreInFlight = false;
     }
   }
 
@@ -1787,6 +1998,7 @@
       sendNativeMessage({ type: "toggle_size" });
     });
     window.addEventListener("hulk-focus-chat", focusChatInput);
+    window.addEventListener("storage", handleStorageEvent);
 
     elements.ownAppOpacity.addEventListener("pointerdown", function () {
       ownDragging = true;

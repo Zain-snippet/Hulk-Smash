@@ -21,14 +21,21 @@ use super::record_diagnostic;
 
 thread_local! {
     static OVERLAY_ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static OVERLAY_HWND: Cell<isize> = const { Cell::new(0) };
+    static OVERLAY_HWNDS: Cell<[isize; 2]> = const { Cell::new([0, 0]) };
     static HOOK: Cell<isize> = const { Cell::new(0) };
 }
 
-/// Updates whether the overlay currently accepts overlay-level shortcuts.
-pub(crate) fn set_overlay_active(active: bool, overlay: HWND) {
+/// Tracks both host windows (app shell and chat companion) so `Esc` hides the
+/// synchronized pair regardless of which window owns keyboard focus.
+pub(crate) fn set_overlay_windows_active(active: bool, windows: [HWND; 2]) {
     OVERLAY_ACTIVE.with(|flag| flag.set(active));
-    OVERLAY_HWND.with(|handle| handle.set(if active { overlay.0 as isize } else { 0 }));
+    OVERLAY_HWNDS.with(|handles| {
+        handles.set(if active {
+            [windows[0].0 as isize, windows[1].0 as isize]
+        } else {
+            [0, 0]
+        })
+    });
 }
 
 /// True while the overlay is visible and accepting overlay-level shortcuts.
@@ -60,7 +67,7 @@ pub(crate) fn install_hook(_control: HWND) -> bool {
 pub(crate) fn uninstall_hook() {
     let raw = HOOK.with(|cell| cell.replace(0));
     OVERLAY_ACTIVE.with(|flag| flag.set(false));
-    OVERLAY_HWND.with(|handle| handle.set(0));
+    OVERLAY_HWNDS.with(|handles| handles.set([0, 0]));
     if raw != 0 {
         let hook = HHOOK(raw as *mut core::ffi::c_void);
         unsafe {
@@ -74,17 +81,19 @@ fn escape_hides_overlay(message: u32, virtual_key: u32, injected: bool) -> bool 
     if injected || message != WM_KEYDOWN || virtual_key != shared::KEY_ESCAPE_VK {
         return false;
     }
-    let raw = OVERLAY_HWND.with(|handle| handle.get());
-    if raw == 0 {
+    let handles = OVERLAY_HWNDS.with(|cell| cell.get());
+    if handles == [0, 0] {
         return false;
     }
-    let overlay = HWND(raw as *mut core::ffi::c_void);
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.0.is_null() {
         return false;
     }
     let root = unsafe { GetAncestor(foreground, GA_ROOT) };
-    root == overlay || foreground == overlay
+    handles.into_iter().filter(|raw| *raw != 0).any(|raw| {
+        root == HWND(raw as *mut core::ffi::c_void)
+            || foreground == HWND(raw as *mut core::ffi::c_void)
+    })
 }
 
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -122,7 +131,7 @@ mod tests {
             u32::from(VK_ESCAPE.0),
             false
         ));
-        OVERLAY_HWND.with(|handle| handle.set(1));
+        OVERLAY_HWNDS.with(|handles| handles.set([1, 0]));
         // With no foreground overlay window in this test process, escape is
         // not intercepted; harmless in production where the host is foreground.
         assert!(!escape_hides_overlay(
@@ -130,16 +139,19 @@ mod tests {
             shared::KEY_ESCAPE_VK,
             false
         ));
-        OVERLAY_HWND.with(|handle| handle.set(0));
+        OVERLAY_HWNDS.with(|handles| handles.set([0, 0]));
     }
 
     #[test]
     fn overlay_gate_and_uninstall_are_idempotent() {
         OVERLAY_ACTIVE.with(|flag| flag.set(false));
         assert!(!overlay_active());
-        set_overlay_active(true, HWND(std::ptr::null_mut()));
+        set_overlay_windows_active(
+            true,
+            [HWND(std::ptr::null_mut()), HWND(std::ptr::null_mut())],
+        );
         assert!(overlay_active());
-        set_overlay_active(false, HWND(std::ptr::null_mut()));
+        set_overlay_windows_active(false, [HWND::default(), HWND::default()]);
         assert!(!overlay_active());
         uninstall_hook();
         uninstall_hook();

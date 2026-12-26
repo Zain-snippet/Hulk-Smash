@@ -333,6 +333,17 @@ code {
   margin-top: 10px;
 }
 
+/* Frameless chat-companion standby notice (mode=chat before sign-in). */
+.chat-standby {
+  width: min(380px, 100%);
+  margin: 56px auto 0;
+  padding: 20px 22px;
+}
+
+.chat-standby .card-note {
+  margin-top: 6px;
+}
+
 /* Fields */
 .field {
   display: flex;
@@ -753,6 +764,18 @@ input[type="range"]:disabled {
   padding-bottom: 12px;
 }
 
+.users-admin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 18px 12px;
+}
+
+.users-card .edit-user-form {
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
 .people-list {
   display: flex;
   flex-direction: column;
@@ -957,4 +980,84 @@ input[type="range"]:disabled {
     padding-left: 16px;
     padding-right: 16px;
   }
+}
+
+/* Two-window native split modes.
+   - ?mode=shell renders the app shell/header/sidebar/opacity/admin controls
+     without any chat thread or composer.
+   - ?mode=chat renders only the active chat thread and composer (the framed
+     shell, login, opacity controls, and admin sidebar are hidden). */
+body.mode-shell #userView {
+  display: none !important;
+}
+
+body.mode-shell #adminView .chat-card {
+  display: none !important;
+}
+
+body.mode-shell .admin-layout {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 760px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+body.mode-chat .app-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: none;
+  height: 100vh;
+  min-height: 100vh;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+body.mode-chat .topbar,
+body.mode-chat .footer,
+body.mode-chat #loginScreen,
+body.mode-chat #ownOpacityCard,
+body.mode-chat .side-column {
+  display: none !important;
+}
+
+body.mode-chat #appView {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+body.mode-chat .layout,
+body.mode-chat .user-layout,
+body.mode-chat .admin-layout {
+  display: flex;
+  flex: 1;
+  align-items: stretch;
+  width: 100%;
+  max-width: none;
+  min-height: 0;
+  margin: 0;
+}
+
+body.mode-chat .chat-card {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: rgba(255, 255, 255, var(--chat-opacity));
+}
+
+body.mode-chat .message-list {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+
+body.mode-chat .chat-standby {
+  margin: auto;
 }

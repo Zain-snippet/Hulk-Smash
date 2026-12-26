@@ -58,6 +58,11 @@
       <p class="hint" id="loginHint" role="status" aria-live="polite"></p>
     </section>
 
+    <section class="card chat-standby" id="chatStandby" hidden aria-live="polite">
+      <h2>Chat</h2>
+      <p class="card-note" id="chatStandbyNote">Sign in from the Hulk-Smash window to start chatting.</p>
+    </section>
+
     <div id="appView" hidden>
       <section class="card opacity-bar" id="ownOpacityCard" aria-labelledby="ownOpacityTitle">
         <div class="opacity-heading">
@@ -115,32 +120,7 @@
                 <p class="card-note" id="adminChatMeta">Select a user to open their direct chat.</p>
               </div>
             </div>
-            <div class="chat-header-actions">
-              <button class="button small" id="editUserButton" type="button" hidden>Edit</button>
-              <button class="button small danger" id="removeUserButton" type="button" hidden>Remove</button>
-            </div>
           </div>
-          <form class="edit-user-form" id="editUserForm" hidden>
-            <div class="edit-form-grid">
-              <label class="field">
-                <span class="field-label">Display name</span>
-                <input id="editDisplayName" type="text" maxlength="80" autocomplete="off" required>
-              </label>
-              <label class="field">
-                <span class="field-label">Username</span>
-                <input id="editUsername" type="text" maxlength="64" autocomplete="off" required>
-              </label>
-              <label class="field">
-                <span class="field-label">New password <span class="field-hint-inline">(optional)</span></span>
-                <input id="editPassword" type="password" maxlength="256" autocomplete="new-password" placeholder="Leave blank to keep current">
-              </label>
-            </div>
-            <div class="edit-form-actions">
-              <button class="button primary small" id="saveEditUserButton" type="submit">Save</button>
-              <button class="button small" id="cancelEditUserButton" type="button">Cancel</button>
-            </div>
-            <p class="hint" id="editUserHint" role="status" aria-live="polite"></p>
-          </form>
           <div class="message-list" id="adminMessageList" aria-live="polite" aria-label="Direct messages"></div>
           <form class="composer" id="adminMessageForm">
             <label class="sr-only" for="adminMessageInput">Message</label>
@@ -186,6 +166,31 @@
               </div>
               <span class="tag" id="usersCount">0 users</span>
             </div>
+            <div class="users-admin-actions" id="usersAdminActions" hidden>
+              <button class="button small" id="editUserButton" type="button" hidden>Edit</button>
+              <button class="button small danger" id="removeUserButton" type="button" hidden>Remove</button>
+            </div>
+            <form class="edit-user-form" id="editUserForm" hidden>
+              <div class="edit-form-grid">
+                <label class="field">
+                  <span class="field-label">Display name</span>
+                  <input id="editDisplayName" type="text" maxlength="80" autocomplete="off" required>
+                </label>
+                <label class="field">
+                  <span class="field-label">Username</span>
+                  <input id="editUsername" type="text" maxlength="64" autocomplete="off" required>
+                </label>
+                <label class="field">
+                  <span class="field-label">New password <span class="field-hint-inline">(optional)</span></span>
+                  <input id="editPassword" type="password" maxlength="256" autocomplete="new-password" placeholder="Leave blank to keep current">
+                </label>
+              </div>
+              <div class="edit-form-actions">
+                <button class="button primary small" id="saveEditUserButton" type="submit">Save</button>
+                <button class="button small" id="cancelEditUserButton" type="button">Cancel</button>
+              </div>
+              <p class="hint" id="editUserHint" role="status" aria-live="polite"></p>
+            </form>
             <div class="people-list" id="adminUserList" aria-live="polite"></div>
             <form class="add-user-form" id="addUserForm" novalidate>
               <h3>Add User</h3>
