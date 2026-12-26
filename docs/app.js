@@ -423,7 +423,8 @@
   function setOpacityVars(appValue, chatValue) {
     const appOpacity = clampOpacity(appValue, 1);
     const chatOpacity = clampOpacity(chatValue, 1);
-    document.documentElement.style.setProperty("--app-opacity", String(appOpacity));
+    // App opacity is applied natively via SetLayeredWindowAttributes LWA_ALPHA;
+    // only chat surfaces use a CSS opacity variable.
     document.documentElement.style.setProperty("--chat-opacity", String(chatOpacity));
     if (appOpacity !== lastNativeAppOpacity) {
       lastNativeAppOpacity = appOpacity;

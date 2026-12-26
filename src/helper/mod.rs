@@ -20,7 +20,6 @@ use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
     POINT, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, DT_CENTER, DT_WORDBREAK, DrawTextW, EndPaint, GetMonitorInfoW, HBRUSH,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, SetBkMode, SetTextColor, TRANSPARENT,
@@ -30,7 +29,6 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
@@ -79,8 +77,9 @@ const OVERLAY_BASE_DPI: u32 = 96;
 /// The overlay uses a standard caption so it can be dragged, plus a sizing
 /// frame so it can be resized. Tool-window/topmost ex-styles keep it floating
 /// above the workspace and out of the taskbar and Alt+Tab switcher. Layered
-/// style with full alpha lets DWM composite the host cleanly so capture
-/// exclusion does not leave a black fallback rectangle in screenshots.
+/// style lets `SetLayeredWindowAttributes(..., LWA_ALPHA)` fade the entire
+/// overlay reliably on Windows 10 while capture exclusion keeps it out of
+/// screenshots.
 fn overlay_window_ex_style() -> WINDOW_EX_STYLE {
     WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED
 }
@@ -1034,62 +1033,38 @@ fn check_zorder(overlay: HWND) {
     });
 }
 
-/// Keeps the overlay host styled as a fully opaque layered window. The
-/// explicit full alpha lets DWM composite the capture-excluded surface without
-/// a black fallback rectangle in screenshots.
+/// Keeps the overlay host styled as a layered window using the stored
+/// `LWA_ALPHA` value. Capture exclusion is applied separately once the window
+/// is shown.
 fn apply_layered_window_attributes(overlay: HWND) -> bool {
     let alpha = UI_STATE
         .with(|cell| cell.borrow().as_ref().map(|state| state.overlay_alpha))
         .unwrap_or(255);
-    let layered = apply_layered_window_attributes_with_alpha(overlay, alpha);
-    let transparent = apply_dwm_transparency(overlay);
-    layered && transparent
+    apply_layered_window_attributes_with_alpha(overlay, alpha)
 }
 
-/// Gives DWM a fully extended sheet-of-glass frame so pixels composited by the
-/// transparent WebView2 controller reveal the desktop instead of an opaque
-/// host background. The host class registers no background brush and paints no
-/// opaque fill, so app opacity is rendered only by the page's translucent CSS
-/// surfaces.
-fn dwm_transparent_margins() -> MARGINS {
-    MARGINS {
-        cxLeftWidth: -1,
-        cxRightWidth: -1,
-        cyTopHeight: -1,
-        cyBottomHeight: -1,
-    }
-}
-
-fn apply_dwm_transparency(overlay: HWND) -> bool {
-    let margins = dwm_transparent_margins();
-    match unsafe { DwmExtendFrameIntoClientArea(overlay, &margins) } {
-        Ok(()) => true,
-        Err(error) => {
-            record_diagnostic_with_detail(
-                shared::DIAG_EVENT_OVERLAY_SHOW,
-                &format!("DwmExtendFrameIntoClientArea failed error={error}"),
-            );
-            false
-        }
-    }
+fn opacity_to_alpha(value: f64) -> u8 {
+    (value.clamp(0.2, 1.0) * 255.0).round() as u8
 }
 
 /// Handles the live app-opacity value sent from the overlay page through the
-/// WebView2 bridge (`{"type":"set_app_opacity","value":0.2..1.0}`). App
-/// opacity is rendered with CSS backgrounds in the page, so the native host
-/// stays fully opaque and the chat surface is never faded by `LWA_ALPHA`.
+/// WebView2 bridge (`{"type":"set_app_opacity","value":0.2..1.0}`). Applies
+/// whole-window `LWA_ALPHA` directly so the entire overlay becomes see-through
+/// reliably on Windows 10.
 pub(crate) fn apply_overlay_opacity(value: f64) {
     if !value.is_finite() {
         return;
     }
-    let _clamped = value.clamp(0.2, 1.0);
+    let alpha = opacity_to_alpha(value);
     let Some(overlay) = with_state(|state| {
-        state.overlay_alpha = 255;
+        state.overlay_alpha = alpha;
         state.overlay
     }) else {
         return;
     };
-    let _ = apply_layered_window_attributes_with_alpha(overlay, 255);
+    unsafe {
+        let _ = SetLayeredWindowAttributes(overlay, COLORREF(0), alpha, LWA_ALPHA);
+    }
 }
 
 fn apply_layered_window_attributes_with_alpha(overlay: HWND, alpha: u8) -> bool {
@@ -1221,10 +1196,8 @@ fn paint_overlay(hwnd: HWND) {
     unsafe {
         let mut paint = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut paint);
-        // Never fill the client area: the host is a DWM glass frame backed by
-        // a transparent WebView2 controller, so the desktop shows through.
-        // Status text is a fallback only; painting it behind an active
-        // transparent WebView2 child would bleed through the page.
+        // Never fill the client area: the WebView2 surface is rendered with
+        // whole-window layered alpha, so only status fallback text is drawn.
         if !webview::is_ready() {
             let status = with_state(|state| state.status.clone()).unwrap_or_default();
             let mut client = RECT::default();
@@ -1885,11 +1858,15 @@ mod tests {
         assert_ne!(ex_style.0 & WS_EX_TOOLWINDOW.0, 0);
         assert_ne!(ex_style.0 & WS_EX_LAYERED.0, 0);
         assert!(class_background_brush().0.is_null());
-        let margins = dwm_transparent_margins();
-        assert_eq!(margins.cxLeftWidth, -1);
-        assert_eq!(margins.cxRightWidth, -1);
-        assert_eq!(margins.cyTopHeight, -1);
-        assert_eq!(margins.cyBottomHeight, -1);
+    }
+
+    #[test]
+    fn app_opacity_maps_to_layered_alpha() {
+        assert_eq!(opacity_to_alpha(0.2), 51);
+        assert_eq!(opacity_to_alpha(0.5), 128);
+        assert_eq!(opacity_to_alpha(1.0), 255);
+        assert_eq!(opacity_to_alpha(0.0), 51);
+        assert_eq!(opacity_to_alpha(2.0), 255);
     }
 
     #[test]

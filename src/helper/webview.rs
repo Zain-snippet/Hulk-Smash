@@ -16,8 +16,8 @@ use std::ptr;
 use std::rc::Rc;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_COLOR, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, ICoreWebView2,
-    ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, ICoreWebView2, ICoreWebView2Controller,
+    ICoreWebView2Environment,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoTaskMemPWSTR,
@@ -253,29 +253,9 @@ fn create_controller(
     )
     .map_err(|error| format!("CreateCoreWebView2Controller failed: {error}"))?;
 
-    let controller = slot
-        .borrow_mut()
+    slot.borrow_mut()
         .take()
-        .ok_or_else(|| "WebView2 controller callback returned no controller".to_owned())?;
-    configure_transparent_background(&controller)?;
-    Ok(controller)
-}
-
-/// Fully transparent default background so CSS alpha in the page exposes the
-/// DWM-composited desktop behind the host instead of WebView2's solid fill.
-const TRANSPARENT_CONTROLLER_BACKGROUND: COREWEBVIEW2_COLOR = COREWEBVIEW2_COLOR {
-    A: 0,
-    R: 0,
-    G: 0,
-    B: 0,
-};
-
-fn configure_transparent_background(controller: &ICoreWebView2Controller) -> Result<(), String> {
-    let controller2 = controller
-        .cast::<ICoreWebView2Controller2>()
-        .map_err(|error| format!("ICoreWebView2Controller2 unavailable: {error}"))?;
-    unsafe { controller2.SetDefaultBackgroundColor(TRANSPARENT_CONTROLLER_BACKGROUND) }
-        .map_err(|error| format!("SetDefaultBackgroundColor failed: {error}"))
+        .ok_or_else(|| "WebView2 controller callback returned no controller".to_owned())
 }
 
 fn configure_settings(webview: &ICoreWebView2) {
@@ -1193,15 +1173,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn transparent_controller_background_has_zero_alpha() {
-        let color = TRANSPARENT_CONTROLLER_BACKGROUND;
-        assert_eq!(color.A, 0);
-        assert_eq!(color.R, 0);
-        assert_eq!(color.G, 0);
-        assert_eq!(color.B, 0);
     }
 
     #[test]
