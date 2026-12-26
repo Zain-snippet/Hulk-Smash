@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Hulk-Smash v0.1.0 workspace preview">
+  <meta name="description" content="Hulk-Smash v0.1.0 direct messages">
   <title>Hulk-Smash v0.1.0</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -14,98 +14,110 @@
         <div class="brand-mark" aria-hidden="true">HS</div>
         <div>
           <h1>Hulk-Smash <span class="version">v0.1.0</span></h1>
-          <p class="subtitle">Workspace preview</p>
+          <p class="subtitle">Direct messages</p>
         </div>
       </div>
-      <div class="status-pill" role="status" aria-live="polite">
+      <div class="status-pill" id="statusPill" role="status" aria-live="polite">
         <span class="status-dot" aria-hidden="true"></span>
-        <span>Status: <strong id="statusText">Online</strong></span>
+        <span>Status: <strong id="statusText">Checking</strong></span>
       </div>
     </header>
 
-    <main class="layout">
-      <section class="card assistant-card" aria-labelledby="assistant-heading">
-        <div class="card-header">
-          <div>
-            <h2 id="assistant-heading">Assistant preview</h2>
-            <p class="card-note" id="cardNote">This interface is live in your browser. Backend services are not connected yet.</p>
+    <section class="card profile-bar" aria-label="Profile">
+      <div class="profile-summary" id="profileSummary" hidden>
+        <div class="avatar profile-avatar" id="profileAvatar" aria-hidden="true">?</div>
+        <div class="profile-identity">
+          <div class="profile-name-row">
+            <h2 id="profileSummaryName">...</h2>
+            <span class="profile-handle" id="profileSummaryHandle"></span>
           </div>
-          <span class="tag" id="connectionBadge">Local preview</span>
+          <p class="profile-note" id="profileSummaryNote"></p>
+        </div>
+        <button class="button" id="editProfileButton" type="button">Edit profile</button>
+      </div>
+
+      <form class="profile-form" id="profileForm" novalidate>
+        <div class="profile-form-heading">
+          <div>
+            <h2 id="profile-heading">Set up your profile</h2>
+            <p class="card-note">Saved in this browser. Others see your name, handle, and note.</p>
+          </div>
+          <span class="tag" id="profileModeTag">New profile</span>
+        </div>
+        <div class="profile-fields">
+          <label class="field">
+            <span class="field-label">Name <span class="required" aria-hidden="true">*</span></span>
+            <input id="profileName" name="name" type="text" maxlength="80" required autocomplete="nickname" placeholder="Your name">
+          </label>
+          <label class="field">
+            <span class="field-label">Handle</span>
+            <input id="profileHandle" name="handle" type="text" maxlength="48" autocomplete="off" placeholder="@handle (optional)">
+          </label>
+          <label class="field field-wide">
+            <span class="field-label">Note</span>
+            <input id="profileNote" name="note" type="text" maxlength="280" autocomplete="off" placeholder="Short note (optional)">
+          </label>
+          <div class="profile-actions">
+            <button class="button primary" id="saveProfileButton" type="submit">Save profile</button>
+            <button class="button" id="cancelProfileButton" type="button" hidden>Cancel</button>
+          </div>
+        </div>
+      </form>
+      <p class="hint profile-hint" id="profileHint" role="status" aria-live="polite"></p>
+    </section>
+
+    <main class="layout">
+      <section class="card chat-card" aria-labelledby="chatHeading">
+        <div class="chat-header">
+          <div class="chat-peer">
+            <button class="button back-button" id="backButton" type="button" hidden aria-label="Back to people">&larr; Back</button>
+            <div class="avatar chat-avatar" id="chatPeerAvatar" aria-hidden="true" hidden>?</div>
+            <div class="chat-title">
+              <h2 id="chatHeading">Direct messages</h2>
+              <p class="card-note" id="chatPeerMeta">Choose a person from the People directory.</p>
+            </div>
+          </div>
+          <span class="tag" id="chatPeerStatus" hidden>Offline</span>
         </div>
 
-        <div class="message-list" id="messageList" aria-live="polite" aria-label="Preview conversation"></div>
+        <div class="message-list" id="messageList" aria-live="polite" aria-label="Direct messages"></div>
 
         <form class="composer" id="messageForm">
-          <label class="sr-only" for="messageInput">Message for the assistant preview</label>
+          <label class="sr-only" for="messageInput">Message</label>
           <textarea
             id="messageInput"
             name="message"
             rows="2"
-            maxlength="500"
-            placeholder="Write a message to preview the assistant layout..."
+            maxlength="2000"
+            placeholder="Select a person to start chatting..."
             autocomplete="off"
+            disabled
           ></textarea>
           <div class="composer-footer">
-            <span class="hint" id="messageHint">Preview messages stay in this tab only.</span>
-            <button class="button primary" id="sendButton" type="submit">Send preview</button>
+            <span class="hint" id="messageHint">Choose someone from the People directory first.</span>
+            <button class="button primary" id="sendButton" type="submit" disabled>Send</button>
           </div>
         </form>
       </section>
 
-      <div class="side-column">
-        <section class="card session-card" aria-labelledby="session-heading">
+      <aside class="side-column">
+        <section class="card people-card" aria-labelledby="people-heading">
           <div class="card-header">
-            <h2 id="session-heading">Current session</h2>
-            <span class="tag" id="sessionState">Active</span>
+            <div>
+              <h2 id="people-heading">People</h2>
+              <p class="card-note">Click someone to open a direct 1-on-1 chat.</p>
+            </div>
+            <span class="tag" id="peopleCount">0 online</span>
           </div>
-
-          <div class="clock-block">
-            <span class="eyebrow">Local time</span>
-            <strong class="clock-time" id="clockTime">--:--:--</strong>
-            <span class="clock-date" id="clockDate">Loading date...</span>
-          </div>
-
-          <dl class="info-list">
-            <div class="info-row">
-              <dt>Session ID</dt>
-              <dd><code id="sessionId">...</code></dd>
-            </div>
-            <div class="info-row">
-              <dt>Started</dt>
-              <dd id="sessionStarted">...</dd>
-            </div>
-            <div class="info-row">
-              <dt>Elapsed</dt>
-              <dd id="sessionElapsed">00:00:00</dd>
-            </div>
-            <div class="info-row">
-              <dt>Time zone</dt>
-              <dd id="timeZone">...</dd>
-            </div>
-            <div class="info-row">
-              <dt>Last status check</dt>
-              <dd id="lastChecked">...</dd>
-            </div>
-          </dl>
+          <div class="people-list" id="peopleList" aria-live="polite"></div>
+          <p class="sync-note" id="syncNote" role="status" aria-live="polite">Connecting...</p>
         </section>
-
-        <section class="card controls-card" aria-labelledby="controls-heading">
-          <div class="card-header">
-            <h2 id="controls-heading">Quick controls</h2>
-          </div>
-          <div class="button-stack">
-            <button class="button" type="button" id="refreshStatus">Refresh status</button>
-            <button class="button" type="button" id="copySummary">Copy session summary</button>
-            <button class="button" type="button" id="newSession">Start new session</button>
-          </div>
-          <p class="action-feedback" id="actionFeedback" role="status" aria-live="polite"></p>
-        </section>
-      </div>
+      </aside>
     </main>
 
     <footer class="footer">
       <span>Hulk-Smash v0.1.0</span>
-      <span id="footerNote">Static preview on GitHub Pages. Backend services are not connected yet.</span>
+      <span id="footerNote">Direct messages powered by the live Hulk-Smash backend.</span>
     </footer>
   </div>
 
