@@ -23,8 +23,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LWIN, VK_MENU, VK_RWIN, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    CallNextHookEx, GA_ROOT, GetAncestor, GetForegroundWindow, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_INJECTED, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
+    WM_SYSKEYDOWN,
 };
 
 use crate::shared;
@@ -33,12 +34,14 @@ use super::record_diagnostic;
 
 thread_local! {
     static OVERLAY_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static OVERLAY_HWND: Cell<isize> = const { Cell::new(0) };
     static HOOK: Cell<isize> = const { Cell::new(0) };
 }
 
 /// Updates whether the overlay currently accepts forwarded input.
-pub(crate) fn set_overlay_active(active: bool, _control: HWND) {
+pub(crate) fn set_overlay_active(active: bool, overlay: HWND) {
     OVERLAY_ACTIVE.with(|flag| flag.set(active));
+    OVERLAY_HWND.with(|handle| handle.set(if active { overlay.0 as isize } else { 0 }));
 }
 
 /// True while the overlay is visible and accepting input.
@@ -70,6 +73,7 @@ pub(crate) fn install_hook(_control: HWND) -> bool {
 pub(crate) fn uninstall_hook() {
     let raw = HOOK.with(|cell| cell.replace(0));
     OVERLAY_ACTIVE.with(|flag| flag.set(false));
+    OVERLAY_HWND.with(|handle| handle.set(0));
     if raw != 0 {
         let hook = HHOOK(raw as *mut core::ffi::c_void);
         unsafe {
@@ -212,11 +216,32 @@ fn shortcut_is_paste(virtual_key: u32) -> bool {
     VIRTUAL_KEY(virtual_key as u16) == VK_V
 }
 
+fn escape_hides_overlay(message: u32, virtual_key: u32, injected: bool) -> bool {
+    if injected || message != WM_KEYDOWN || virtual_key != shared::KEY_ESCAPE_VK {
+        return false;
+    }
+    let raw = OVERLAY_HWND.with(|handle| handle.get());
+    if raw == 0 {
+        return false;
+    }
+    let overlay = HWND(raw as *mut core::ffi::c_void);
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.0.is_null() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(foreground, GA_ROOT) };
+    root == overlay || foreground == overlay
+}
+
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && overlay_active() {
         let message = wparam.0 as u32;
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let injected = (event.flags.0 & LLKHF_INJECTED.0) != 0;
+        if escape_hides_overlay(message, event.vkCode, injected) {
+            super::hide_overlay();
+            return LRESULT(1);
+        }
         let route = classify_key(
             message,
             event.vkCode,
@@ -306,6 +331,25 @@ mod tests {
             classify_key(WM_KEYDOWN, v, false, true, false, false, false),
             KeyRoute::TypeText
         );
+    }
+
+    #[test]
+    fn escape_only_hides_for_real_keydown_when_overlay_is_registered() {
+        assert!(!escape_hides_overlay(
+            WM_KEYDOWN,
+            shared::KEY_ESCAPE_VK,
+            true
+        ));
+        assert!(!escape_hides_overlay(
+            WM_KEYDOWN,
+            shared::KEY_ESCAPE_VK,
+            false
+        ));
+        OVERLAY_HWND.with(|handle| handle.set(1));
+        // With no foreground overlay window in this test process, escape is
+        // not intercepted; classification tests still cover non-Esc keys.
+        assert!(!escape_hides_overlay(0x0101, shared::KEY_ESCAPE_VK, false));
+        OVERLAY_HWND.with(|handle| handle.set(0));
     }
 
     #[test]

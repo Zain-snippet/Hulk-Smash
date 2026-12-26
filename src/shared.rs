@@ -112,10 +112,6 @@ pub const UNINSTALL_VALUE_DISPLAY_NAME: &str = "DisplayName";
 pub const UNINSTALL_VALUE_DISPLAY_VERSION: &str = "DisplayVersion";
 pub const UNINSTALL_VALUE_UNINSTALL_STRING: &str = "UninstallString";
 
-/// Local status page shown in the app window while the assistant URL is still
-/// an unconfigured placeholder. Written under `%TEMP%`.
-pub const HOME_PAGE_FILE_NAME: &str = "hulk-smash-home.html";
-
 /// Desktop and Start Menu shortcut file name.
 pub const SHORTCUT_FILE_NAME: &str = "Hulk-Smash.lnk";
 
@@ -158,8 +154,8 @@ pub const CONTROL_STOP_WPARAM: usize = 2;
 /// worker result is queued for the UI thread.
 pub const WORKER_EVENT_MESSAGE: u32 = 0x8003;
 /// Private control-window message used by a second launch (for example,
-/// clicking the Hulk-Smash shortcut again) to ask the running helper to reopen
-/// its app window.
+/// clicking the Hulk-Smash shortcut again) to ask the running helper to show
+/// and focus its overlay window.
 pub const CONTROL_SHOW_MESSAGE: u32 = 0x8004;
 
 /// Bounded wait and retry values verified from the installer workflow.
@@ -177,8 +173,8 @@ pub const HOTKEY_QUIT_LABEL: &str = "Ctrl+Alt+Q";
 pub const KEY_ESCAPE_LABEL: &str = "Esc";
 
 /// Win32 hotkey values: `RegisterHotKey` modifiers and virtual-key codes.
-/// `Ctrl+Shift+B` is kept deliberately neutral because its action was not
-/// statically established (`plan.md` section 1.5).
+/// `Ctrl+Shift+B` shows/focuses the overlay and focuses the WebView2 input
+/// bridge.
 pub const HOTKEY_SHOW_HIDE_MODIFIERS: u32 = MOD_ALT | MOD_CONTROL;
 pub const HOTKEY_SHOW_HIDE_VK: u32 = VK_L;
 pub const HOTKEY_CTRL_SHIFT_B_MODIFIERS: u32 = MOD_CONTROL | MOD_SHIFT;
@@ -213,23 +209,22 @@ pub const MENU_ID_ADD_TIME: u32 = 4;
 pub const MENU_ID_RESET_LOCAL_ACCOUNT: u32 = 5;
 pub const MENU_ID_DIAGNOSTICS: u32 = 6;
 pub const MENU_ID_QUIT: u32 = 7;
-pub const MENU_ID_OPEN_APP: u32 = 8;
 
 /// Tray menu labels.
-pub const MENU_SHOW_HIDE_LABEL: &str = "Show / Hide (Ctrl+Alt+L)";
+pub const MENU_SHOW_HIDE_LABEL: &str = "Show / Hide Overlay (Ctrl+Alt+L)";
 pub const MENU_SIGN_IN_LABEL: &str = "Sign in";
 pub const MENU_CHECK_ACCOUNT_LABEL: &str = "Check account status";
 pub const MENU_ADD_TIME_LABEL: &str = "Add time";
 pub const MENU_RESET_LOCAL_ACCOUNT_LABEL: &str = "Reset local account...";
 pub const MENU_DIAGNOSTICS_LABEL: &str = "Diagnostics";
 pub const MENU_QUIT_LABEL: &str = "Quit";
-pub const MENU_OPEN_APP_LABEL: &str = "Open Hulk-Smash";
 
-/// Overlay window class, title, and bounded geometry.
+/// Overlay window class, title, and bounded logical geometry. The overlay is
+/// scaled for the current monitor DPI at runtime.
 pub const OVERLAY_WINDOW_CLASS: &str = "HulkSmashOverlay";
 pub const OVERLAY_WINDOW_TITLE: &str = PRODUCT_NAME;
-pub const OVERLAY_WIDTH: i32 = 480;
-pub const OVERLAY_HEIGHT: i32 = 640;
+pub const OVERLAY_WIDTH: i32 = 420;
+pub const OVERLAY_HEIGHT: i32 = 560;
 pub const OVERLAY_MARGIN: i32 = 24;
 
 /// Helper status vocabulary used for the tray tooltip, diagnostics, and the

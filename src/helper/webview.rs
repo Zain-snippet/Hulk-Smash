@@ -38,6 +38,10 @@ use crate::shared;
 
 use super::record_diagnostic;
 
+/// Test-only environment switch that suppresses the interactive WebView2
+/// download prompt while exercising helper lifecycle behavior.
+const SUPPRESS_PROMPT_ENV: &str = "HULK_SMASH_NO_WEBVIEW2_PROMPT";
+
 type GetAvailableVersionFn = unsafe extern "system" fn(*const u16, *mut *mut u16) -> i32;
 type CreateEnvironmentWithOptionsFn =
     unsafe extern "system" fn(*const u16, *const u16, *mut c_void, *mut c_void) -> i32;
@@ -569,6 +573,9 @@ pub(crate) fn show_download_prompt_once() {
     };
     let already_shown = PROMPT_SHOWN.with(|shown| shown.replace(true));
     if already_shown {
+        return;
+    }
+    if std::env::var_os(SUPPRESS_PROMPT_ENV).is_some() {
         return;
     }
     std::thread::spawn(move || show_download_prompt(&message));

@@ -11,8 +11,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::mem::size_of;
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::ptr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,12 +30,13 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW, ShellExecuteW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -45,14 +45,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IDYES,
     IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MB_ICONQUESTION, MB_SETFOREGROUND,
     MB_YESNO, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
-    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_ENDSESSION,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    RegisterWindowMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+    WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
 
@@ -71,61 +71,18 @@ const OVERLAY_CHECK_TIMER_MS: u32 = 2_000;
 const TRAY_TIP_CAPACITY: usize = 128;
 const MAX_DIAGNOSTICS: usize = shared::DIAGNOSTIC_EVENT_LIMIT;
 const MAX_ZORDER_WINDOWS_SCANNED: usize = 8;
+const OVERLAY_BASE_DPI: u32 = 96;
 
-/// Standard per-user/all-users Chrome installation location relative to the
-/// Program Files or Local AppData roots.
-const CHROME_RELATIVE_PATH: &str = r"Google\Chrome\Application\chrome.exe";
-/// Internal switch used by lifecycle tests to avoid opening a real browser
-/// window while exercising the helper process.
-const SKIP_BROWSER_LAUNCH_ENV: &str = "HULK_SMASH_NO_BROWSER_LAUNCH";
+/// The overlay uses a standard caption so it can be dragged, plus a sizing
+/// frame so it can be resized. Tool-window/topmost ex-styles keep it floating
+/// above the workspace and out of the taskbar and Alt+Tab switcher.
+fn overlay_window_ex_style() -> WINDOW_EX_STYLE {
+    WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+}
 
-/// Static status page shown in the app window while the assistant URL is still
-/// a `.invalid` placeholder. Placeholders are replaced at runtime.
-const HOME_PAGE_TEMPLATE: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hulk-Smash v__VERSION__</title>
-<style>
-  :root { color-scheme: light; }
-  html, body { height: 100%; margin: 0; }
-  body {
-    background: #F5F5EB;
-    color: #1D1D1D;
-    font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  main { width: min(560px, calc(100% - 48px)); padding: 32px; }
-  h1 { margin: 0 0 12px; font-size: 30px; font-weight: 600; letter-spacing: -0.01em; }
-  .status { margin: 0 0 20px; font-size: 16px; }
-  .status strong { color: #1D1D1D; }
-  .note { margin: 0 0 18px; font-size: 15px; line-height: 1.5; color: #1D1D1D; }
-  .endpoint {
-    margin: 0;
-    padding: 10px 12px;
-    border: 1px solid #D8D8CC;
-    border-radius: 6px;
-    background: #FFFFFF;
-    color: #1D1D1D;
-    font-family: Consolas, "Cascadia Mono", monospace;
-    font-size: 13px;
-    word-break: break-all;
-  }
-</style>
-</head>
-<body>
-<main>
-  <h1>Hulk-Smash v__VERSION__</h1>
-  <p class="status">Status: <strong>Running</strong></p>
-  <p class="note">The backend URL is not configured yet. Hulk-Smash is still using placeholder service endpoints, so the assistant is not available.</p>
-  <p class="endpoint">Backend endpoint: __BACKEND__</p>
-</main>
-</body>
-</html>
-"#;
+fn overlay_window_style() -> WINDOW_STYLE {
+    WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+}
 
 /// Runs the helper.
 ///
@@ -184,8 +141,8 @@ fn acquire_named_mutex(name: &str) -> Result<Option<SingleInstance>, String> {
 fn acquire_single_instance() -> Result<Option<SingleInstance>, String> {
     let instance = acquire_named_mutex(shared::SINGLE_INSTANCE_MUTEX_NAME)?;
     if instance.is_none() {
-        // Another helper is already running. Ask it to reopen its app window
-        // before this second process exits.
+        // Another helper is already running. Ask it to show and focus its
+        // overlay before this second process exits.
         signal_existing_instance();
     }
     Ok(instance)
@@ -210,173 +167,10 @@ fn signal_existing_instance() {
     }
 }
 
-fn assistant_url_is_placeholder(url: &str) -> bool {
-    let without_scheme = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    let authority = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or(bracketed)
-    } else {
-        host_port.split(':').next().unwrap_or(host_port)
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "invalid" || host.ends_with(".invalid")
-}
-
-fn render_home_page() -> String {
-    HOME_PAGE_TEMPLATE
-        .replace("__VERSION__", shared::PACKAGE_VERSION)
-        .replace("__BACKEND__", shared::SERVICE_BASE_URL)
-}
-
-fn file_url_from_path(path: &Path) -> String {
-    let normalized = path.to_string_lossy().replace('\\', "/");
-    let prefix = if normalized.starts_with("//") {
-        "file:"
-    } else {
-        "file:///"
-    };
-    let mut url = String::from(prefix);
-    for byte in normalized.as_bytes() {
-        let byte = *byte;
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
-            url.push(byte as char);
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    url
-}
-
-fn write_home_page() -> Result<PathBuf, String> {
-    let temp_dir = std::env::var_os("TEMP")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let path = temp_dir.join(shared::HOME_PAGE_FILE_NAME);
-    let html = render_home_page();
-    shared::atomic_write(&path, html.as_bytes()).map_err(|error| {
-        format!(
-            "Could not create the Hulk-Smash status page at {}: {error}",
-            path.display()
-        )
-    })?;
-    Ok(path)
-}
-
-fn chrome_program_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-        if let Some(root) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
-            let path = PathBuf::from(root);
-            if !roots.contains(&path) {
-                roots.push(path);
-            }
-        }
-    }
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty())
-    {
-        let path = PathBuf::from(local_app_data);
-        if !roots.contains(&path) {
-            roots.push(path);
-        }
-    }
-    roots
-}
-
-fn find_chrome_executable() -> Option<PathBuf> {
-    chrome_program_roots()
-        .into_iter()
-        .map(|root| root.join(CHROME_RELATIVE_PATH))
-        .find(|candidate| candidate.is_file())
-}
-
-struct AppWindowTarget {
-    url: String,
-    local_page: Option<PathBuf>,
-}
-
-fn app_window_target() -> Result<AppWindowTarget, String> {
-    if assistant_url_is_placeholder(shared::ASSISTANT_URL) {
-        let page = write_home_page()?;
-        let url = file_url_from_path(&page);
-        Ok(AppWindowTarget {
-            url,
-            local_page: Some(page),
-        })
-    } else {
-        Ok(AppWindowTarget {
-            url: shared::ASSISTANT_URL.to_owned(),
-            local_page: None,
-        })
-    }
-}
-
-fn launch_chrome_app(chrome: &Path, url: &str) -> Result<(), String> {
-    Command::new(chrome)
-        .arg(format!("--app={url}"))
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Could not start Google Chrome: {error}"))
-}
-
-fn open_target_in_default_browser(target: &AppWindowTarget) -> Result<(), String> {
-    if let Some(page) = &target.local_page {
-        let operation = wide_string(shared::SHELL_VERB_OPEN);
-        let file = wide_string(&page.to_string_lossy());
-        let code = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(operation.as_ptr()),
-                PCWSTR(file.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        }
-        .0 as isize;
-        if code > 32 {
-            Ok(())
-        } else {
-            Err(format!(
-                "Could not open the Hulk-Smash status page in the default browser (ShellExecuteW returned {code})."
-            ))
-        }
-    } else {
-        shared::open_browser_url(&target.url)
-            .map_err(|error| format!("Could not open Hulk-Smash in the default browser: {error}"))
-    }
-}
-
-fn open_app_window() -> Result<(), String> {
-    if std::env::var_os(SKIP_BROWSER_LAUNCH_ENV).is_some() {
-        return Ok(());
-    }
-    let target = app_window_target()?;
-    if let Some(chrome) = find_chrome_executable() {
-        if launch_chrome_app(&chrome, &target.url).is_ok() {
-            return Ok(());
-        }
-    }
-    open_target_in_default_browser(&target)
-}
-
-fn open_app_window_with_notice() {
-    if let Err(message) = open_app_window() {
-        show_notice(&message, true);
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotkeyAction {
     ToggleOverlay,
-    NeutralCtrlShiftB,
+    FocusInputBridge,
     Quit,
     Unknown,
 }
@@ -384,7 +178,7 @@ enum HotkeyAction {
 fn hotkey_action(id: i32) -> HotkeyAction {
     match id {
         shared::HOTKEY_ID_SHOW_HIDE => HotkeyAction::ToggleOverlay,
-        shared::HOTKEY_ID_CTRL_SHIFT_B => HotkeyAction::NeutralCtrlShiftB,
+        shared::HOTKEY_ID_CTRL_SHIFT_B => HotkeyAction::FocusInputBridge,
         shared::HOTKEY_ID_QUIT => HotkeyAction::Quit,
         _ => HotkeyAction::Unknown,
     }
@@ -399,7 +193,6 @@ enum MenuAction {
     ResetLocalAccount,
     Diagnostics,
     Quit,
-    OpenApp,
     Unknown,
 }
 
@@ -412,7 +205,6 @@ fn menu_action(command_id: u32) -> MenuAction {
         shared::MENU_ID_RESET_LOCAL_ACCOUNT => MenuAction::ResetLocalAccount,
         shared::MENU_ID_DIAGNOSTICS => MenuAction::Diagnostics,
         shared::MENU_ID_QUIT => MenuAction::Quit,
-        shared::MENU_ID_OPEN_APP => MenuAction::OpenApp,
         _ => MenuAction::Unknown,
     }
 }
@@ -659,10 +451,10 @@ fn run_helper() -> Result<(), String> {
     let overlay_title = wide_string(shared::OVERLAY_WINDOW_TITLE);
     let overlay = unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            overlay_window_ex_style(),
             PCWSTR(overlay_class.as_ptr()),
             PCWSTR(overlay_title.as_ptr()),
-            WS_POPUP,
+            overlay_window_style(),
             0,
             0,
             shared::OVERLAY_WIDTH,
@@ -674,6 +466,10 @@ fn run_helper() -> Result<(), String> {
         )
     }
     .map_err(|error| format!("creating overlay window failed: {error}"))?;
+    // Exclude the overlay from screen capture immediately upon creation,
+    // before it is shown or hosts the WebView2 child window.
+    let _ = apply_capture_affinity(overlay);
+    place_overlay(overlay);
 
     let registered_control_message = unsafe {
         RegisterWindowMessageW(PCWSTR(wide_string(shared::CONTROL_MESSAGE_NAME).as_ptr()))
@@ -712,18 +508,12 @@ fn run_helper() -> Result<(), String> {
     record_diagnostic(shared::DIAG_EVENT_MUTEX_ACQUIRED);
     record_diagnostic(shared::DIAG_EVENT_APP_LAUNCH);
 
-    // The visible app is Google Chrome in standalone app mode (or the default
-    // browser if Chrome is not installed). While the assistant endpoint is a
-    // placeholder, the app opens the generated local status page instead.
-    open_app_window_with_notice();
-
     match shared::discover_lockdown_browser() {
         Some(_) => record_diagnostic(shared::DIAG_EVENT_LDB_DISCOVERED),
         None => record_diagnostic(shared::DIAG_EVENT_LDB_MISSING),
     }
 
     register_hotkeys(control);
-    apply_capture_affinity(overlay);
     input::install_hook(control);
 
     match webview::start(overlay, local_app_data.as_deref()) {
@@ -738,6 +528,10 @@ fn run_helper() -> Result<(), String> {
             set_status(shared::STATUS_WEBVIEW2_UNAVAILABLE);
         }
     }
+
+    // Show the native WebView2 overlay on startup. This also triggers the
+    // official Microsoft WebView2 prompt once when the loader/runtime is absent.
+    set_overlay_visible(true);
 
     let timer_id = unsafe {
         SetTimer(
@@ -929,26 +723,56 @@ fn toggle_overlay() {
     set_overlay_visible(!currently_visible);
 }
 
+fn focus_overlay(overlay: HWND) {
+    unsafe {
+        let _ = ShowWindow(overlay, SW_SHOW);
+        let _ = SetWindowPos(
+            overlay,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(overlay);
+    }
+}
+
+fn focus_input_bridge() {
+    record_diagnostic(shared::DIAG_EVENT_CTRL_SHIFT_B);
+    if !with_state(|state| state.overlay_visible).unwrap_or(false) {
+        set_overlay_visible(true);
+        return;
+    }
+    let Some(overlay) = with_state(|state| state.overlay) else {
+        return;
+    };
+    focus_overlay(overlay);
+    input::set_overlay_active(true, overlay);
+    let _ = webview::request_focus();
+}
+
+fn show_and_focus_overlay() {
+    if !with_state(|state| state.overlay_visible).unwrap_or(false) {
+        set_overlay_visible(true);
+        return;
+    }
+    let Some(overlay) = with_state(|state| state.overlay) else {
+        return;
+    };
+    focus_overlay(overlay);
+    input::set_overlay_active(true, overlay);
+    let _ = webview::request_focus();
+}
+
 fn set_overlay_visible(visible: bool) {
-    let Some((overlay, control)) = with_state(|state| (state.overlay, state.control)) else {
+    let Some((overlay, _control)) = with_state(|state| (state.overlay, state.control)) else {
         return;
     };
     if visible {
-        place_overlay(overlay);
         apply_capture_affinity(overlay);
-        unsafe {
-            let _ = ShowWindow(overlay, SW_SHOW);
-            let _ = SetWindowPos(
-                overlay,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            let _ = SetForegroundWindow(overlay);
-        }
+        focus_overlay(overlay);
         with_state(|state| state.overlay_visible = true);
         record_diagnostic(shared::DIAG_EVENT_OVERLAY_SHOW);
         check_overlay_placement(overlay);
@@ -956,15 +780,15 @@ fn set_overlay_visible(visible: bool) {
         check_capture_affinity(overlay);
         webview::sync_bounds(overlay);
         webview::show_download_prompt_once();
-        webview::request_focus();
-        input::set_overlay_active(true, control);
+        let _ = webview::request_focus();
+        input::set_overlay_active(true, overlay);
     } else {
         unsafe {
             let _ = ShowWindow(overlay, SW_HIDE);
         }
         with_state(|state| state.overlay_visible = false);
         record_diagnostic(shared::DIAG_EVENT_OVERLAY_HIDE);
-        input::set_overlay_active(false, control);
+        input::set_overlay_active(false, overlay);
     }
 }
 
@@ -974,22 +798,71 @@ fn hide_overlay() {
     }
 }
 
-fn compute_overlay_bounds(work: RECT) -> RECT {
+fn overlay_scale(value: i32, dpi: u32) -> i32 {
+    let base = i64::from(OVERLAY_BASE_DPI);
+    let scaled = (i64::from(value) * i64::from(dpi) + base / 2) / base;
+    scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+fn overlay_window_size_for_client(client_width: i32, client_height: i32, dpi: u32) -> (i32, i32) {
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: client_width.max(1),
+        bottom: client_height.max(1),
+    };
+    let adjusted = unsafe {
+        AdjustWindowRectExForDpi(
+            &mut rect,
+            overlay_window_style(),
+            false,
+            overlay_window_ex_style(),
+            dpi.max(1),
+        )
+    };
+    if adjusted.is_ok() {
+        (
+            (rect.right - rect.left).max(1),
+            (rect.bottom - rect.top).max(1),
+        )
+    } else {
+        (client_width.max(1), client_height.max(1))
+    }
+}
+
+fn compute_overlay_bounds(work: RECT, dpi: u32) -> RECT {
+    let dpi = dpi.max(1);
     let work_width = (work.right - work.left).max(1);
     let work_height = (work.bottom - work.top).max(1);
-    let width = shared::OVERLAY_WIDTH.min((work_width - shared::OVERLAY_MARGIN * 2).max(160));
-    let height = shared::OVERLAY_HEIGHT.min((work_height - shared::OVERLAY_MARGIN * 2).max(160));
-    let mut left = work.right - shared::OVERLAY_MARGIN - width;
-    let min_left = work.left + shared::OVERLAY_MARGIN;
-    if left < min_left {
-        left = min_left;
+    let margin = overlay_scale(shared::OVERLAY_MARGIN, dpi).max(0);
+    let max_outer_width = (work_width - margin * 2).max(1);
+    let max_outer_height = (work_height - margin * 2).max(1);
+
+    let desired_client_width = overlay_scale(shared::OVERLAY_WIDTH, dpi).max(1);
+    let desired_client_height = overlay_scale(shared::OVERLAY_HEIGHT, dpi).max(1);
+    let (mut outer_width, mut outer_height) =
+        overlay_window_size_for_client(desired_client_width, desired_client_height, dpi);
+    if outer_width > max_outer_width || outer_height > max_outer_height {
+        let frame_width = (outer_width - desired_client_width).max(0);
+        let frame_height = (outer_height - desired_client_height).max(0);
+        let client_width = (max_outer_width - frame_width).max(1);
+        let client_height = (max_outer_height - frame_height).max(1);
+        let (clamped_width, clamped_height) =
+            overlay_window_size_for_client(client_width, client_height, dpi);
+        outer_width = clamped_width.clamp(1, max_outer_width);
+        outer_height = clamped_height.clamp(1, max_outer_height);
     }
-    let top = work.top + shared::OVERLAY_MARGIN;
+
+    let right = work.right - margin;
+    let left = (right - outer_width)
+        .max(work.left + margin)
+        .min((work.right - outer_width).max(work.left));
+    let top = (work.top + margin).min((work.bottom - outer_height).max(work.top));
     RECT {
         left,
         top,
-        right: left + width,
-        bottom: top + height,
+        right: left + outer_width,
+        bottom: top + outer_height,
     }
 }
 
@@ -1004,7 +877,11 @@ fn place_overlay(overlay: HWND) {
         record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
         return;
     }
-    let bounds = compute_overlay_bounds(info.rcWork);
+    let dpi = match unsafe { GetDpiForWindow(overlay) } {
+        0 => OVERLAY_BASE_DPI,
+        dpi => dpi,
+    };
+    let bounds = compute_overlay_bounds(info.rcWork, dpi);
     let result = unsafe {
         SetWindowPos(
             overlay,
@@ -1018,6 +895,8 @@ fn place_overlay(overlay: HWND) {
     };
     if result.is_err() {
         record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
+    } else {
+        webview::sync_bounds(overlay);
     }
 }
 
@@ -1440,9 +1319,8 @@ fn show_tray_menu(control: HWND) {
         Ok(menu) => menu,
         Err(_) => return,
     };
-    let items: [(u32, &str, u32); 4] = [
+    let items: [(u32, &str, u32); 3] = [
         (shared::MENU_ID_SHOW_HIDE, shared::MENU_SHOW_HIDE_LABEL, 0),
-        (shared::MENU_ID_OPEN_APP, shared::MENU_OPEN_APP_LABEL, 0),
         (
             shared::MENU_ID_DIAGNOSTICS,
             shared::MENU_DIAGNOSTICS_LABEL,
@@ -1524,7 +1402,6 @@ fn handle_menu_action(control: HWND, command_id: u32) {
         }
         MenuAction::Diagnostics => show_diagnostics(),
         MenuAction::Quit => request_quit(control),
-        MenuAction::OpenApp => open_app_window_with_notice(),
         MenuAction::Unknown => {}
     }
 }
@@ -1544,7 +1421,8 @@ unsafe extern "system" fn control_window_proc(
     }
 
     if message == shared::CONTROL_SHOW_MESSAGE {
-        open_app_window_with_notice();
+        record_diagnostic(shared::DIAG_EVENT_SINGLE_INSTANCE);
+        show_and_focus_overlay();
         return LRESULT(0);
     }
 
@@ -1552,11 +1430,7 @@ unsafe extern "system" fn control_window_proc(
         WM_HOTKEY => {
             match hotkey_action(wparam.0 as i32) {
                 HotkeyAction::ToggleOverlay => toggle_overlay(),
-                HotkeyAction::NeutralCtrlShiftB => {
-                    // Intentionally neutral: the target's Ctrl+Shift+B action
-                    // was not statically established (`plan.md` section 1.5).
-                    record_diagnostic(shared::DIAG_EVENT_CTRL_SHIFT_B);
-                }
+                HotkeyAction::FocusInputBridge => focus_input_bridge(),
                 HotkeyAction::Quit => request_quit(hwnd),
                 HotkeyAction::Unknown => {}
             }
@@ -1566,7 +1440,7 @@ unsafe extern "system" fn control_window_proc(
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_app_window_with_notice(),
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => toggle_overlay(),
                 _ => {}
             }
             LRESULT(0)
@@ -1682,6 +1556,28 @@ unsafe extern "system" fn overlay_window_proc(
             webview::sync_bounds(hwnd);
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
+        WM_DPICHANGED => {
+            let suggested = lparam.0 as *const RECT;
+            if !suggested.is_null() {
+                let suggested = unsafe { *suggested };
+                let result = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        suggested.left,
+                        suggested.top,
+                        (suggested.right - suggested.left).max(1),
+                        (suggested.bottom - suggested.top).max(1),
+                        SWP_NOACTIVATE,
+                    )
+                };
+                if result.is_err() {
+                    record_diagnostic(shared::DIAG_EVENT_PLACEMENT_FAILED);
+                }
+            }
+            webview::sync_bounds(hwnd);
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE => {
             place_overlay(hwnd);
             webview::sync_bounds(hwnd);
@@ -1703,7 +1599,7 @@ mod tests {
         );
         assert_eq!(
             hotkey_action(shared::HOTKEY_ID_CTRL_SHIFT_B),
-            HotkeyAction::NeutralCtrlShiftB
+            HotkeyAction::FocusInputBridge
         );
         assert_eq!(hotkey_action(shared::HOTKEY_ID_QUIT), HotkeyAction::Quit);
         assert_eq!(hotkey_action(99), HotkeyAction::Unknown);
@@ -1730,44 +1626,27 @@ mod tests {
             MenuAction::Diagnostics
         );
         assert_eq!(menu_action(shared::MENU_ID_QUIT), MenuAction::Quit);
-        assert_eq!(menu_action(shared::MENU_ID_OPEN_APP), MenuAction::OpenApp);
         assert_eq!(menu_action(99), MenuAction::Unknown);
     }
 
     #[test]
-    fn placeholder_url_detection_and_home_page_content() {
+    fn overlay_defaults_are_420x560_draggable_and_topmost_toolwindow() {
+        assert_eq!(shared::OVERLAY_WIDTH, 420);
+        assert_eq!(shared::OVERLAY_HEIGHT, 560);
+        assert_eq!(shared::SERVICE_BASE_URL, "https://api.hulk-smash.invalid");
         assert_eq!(
             shared::ASSISTANT_URL,
             "https://zain-snippet.github.io/Hulk-Smash/"
         );
-        assert!(!assistant_url_is_placeholder(shared::ASSISTANT_URL));
-        assert!(assistant_url_is_placeholder(
-            "https://assistant.example.invalid/"
-        ));
-        assert!(!assistant_url_is_placeholder(
-            "https://assistant.hulk-smash.app/"
-        ));
-        assert!(!assistant_url_is_placeholder(
-            "https://invalid.example.com/"
-        ));
 
-        let html = render_home_page();
-        assert!(html.contains("#F5F5EB"));
-        assert!(html.contains("#1D1D1D"));
-        assert!(html.contains(&format!("Hulk-Smash v{}", shared::PACKAGE_VERSION)));
-        assert!(html.contains("Running"));
-        assert!(html.contains("not configured yet"));
-    }
-
-    #[test]
-    fn home_page_file_url_encodes_windows_path() {
-        let url = file_url_from_path(Path::new(
-            r"C:\Users\Test User\AppData\Local\Temp\hulk-smash-home.html",
-        ));
-        assert_eq!(
-            url,
-            "file:///C:/Users/Test%20User/AppData/Local/Temp/hulk-smash-home.html"
-        );
+        let style = overlay_window_style();
+        assert_ne!(style.0 & WS_POPUP.0, 0);
+        assert_ne!(style.0 & WS_CAPTION.0, 0);
+        assert_ne!(style.0 & WS_SYSMENU.0, 0);
+        assert_ne!(style.0 & WS_THICKFRAME.0, 0);
+        let ex_style = overlay_window_ex_style();
+        assert_ne!(ex_style.0 & WS_EX_TOPMOST.0, 0);
+        assert_ne!(ex_style.0 & WS_EX_TOOLWINDOW.0, 0);
     }
 
     #[test]
@@ -1792,17 +1671,42 @@ mod tests {
     }
 
     #[test]
-    fn overlay_bounds_fit_inside_work_area() {
+    fn overlay_bounds_fit_inside_work_area_and_scale_with_dpi() {
+        assert_eq!(overlay_scale(420, 96), 420);
+        assert_eq!(overlay_scale(560, 96), 560);
+        assert_eq!(overlay_scale(420, 120), 525);
+        assert_eq!(overlay_scale(560, 144), 840);
+
         let work = RECT {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1040,
         };
-        let bounds = compute_overlay_bounds(work);
+        let bounds = compute_overlay_bounds(work, 96);
         assert!(rect_inside(bounds, work));
         assert_eq!(bounds.right, 1920 - shared::OVERLAY_MARGIN);
         assert_eq!(bounds.top, shared::OVERLAY_MARGIN);
+        let (expected_width, expected_height) = overlay_window_size_for_client(420, 560, 96);
+        assert_eq!(bounds.right - bounds.left, expected_width);
+        assert_eq!(bounds.bottom - bounds.top, expected_height);
+        assert!(expected_width >= 420);
+        assert!(expected_height >= 560);
+
+        let hidpi_work = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let hidpi_bounds = compute_overlay_bounds(hidpi_work, 144);
+        assert!(rect_inside(hidpi_bounds, hidpi_work));
+        let margin = overlay_scale(shared::OVERLAY_MARGIN, 144);
+        assert_eq!(hidpi_bounds.right, 2560 - margin);
+        assert_eq!(hidpi_bounds.top, margin);
+        let (hidpi_width, hidpi_height) = overlay_window_size_for_client(630, 840, 144);
+        assert_eq!(hidpi_bounds.right - hidpi_bounds.left, hidpi_width);
+        assert_eq!(hidpi_bounds.bottom - hidpi_bounds.top, hidpi_height);
 
         let negative_work = RECT {
             left: -1280,
@@ -1810,7 +1714,7 @@ mod tests {
             right: 0,
             bottom: 924,
         };
-        let bounds = compute_overlay_bounds(negative_work);
+        let bounds = compute_overlay_bounds(negative_work, 96);
         assert!(rect_inside(bounds, negative_work));
 
         let tiny_work = RECT {
@@ -1819,7 +1723,7 @@ mod tests {
             right: 320,
             bottom: 240,
         };
-        let bounds = compute_overlay_bounds(tiny_work);
+        let bounds = compute_overlay_bounds(tiny_work, 96);
         assert!(rect_inside(bounds, tiny_work));
     }
 
