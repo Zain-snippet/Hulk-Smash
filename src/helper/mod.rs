@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
-    POINT, RECT, WPARAM,
+    POINT, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DT_CENTER, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint,
@@ -43,16 +43,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE,
     GetClientRect, GetCursorPos, GetMessageW, GetWindow, GetWindowDisplayAffinity,
     GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, IDYES,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MB_ICONQUESTION, MB_SETFOREGROUND,
-    MB_YESNO, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
-    WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, LoadIconW, MB_ICONQUESTION,
+    MB_SETFOREGROUND, MB_YESNO, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_PAINT, WM_QUERYENDSESSION,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::PCWSTR;
 
@@ -75,13 +76,21 @@ const OVERLAY_BASE_DPI: u32 = 96;
 
 /// The overlay uses a standard caption so it can be dragged, plus a sizing
 /// frame so it can be resized. Tool-window/topmost ex-styles keep it floating
-/// above the workspace and out of the taskbar and Alt+Tab switcher.
+/// above the workspace and out of the taskbar and Alt+Tab switcher. Layered
+/// style with full alpha lets DWM composite the host cleanly so capture
+/// exclusion does not leave a black fallback rectangle in screenshots.
 fn overlay_window_ex_style() -> WINDOW_EX_STYLE {
-    WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED
 }
 
 fn overlay_window_style() -> WINDOW_STYLE {
     WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+}
+
+/// The overlay classes register no background brush so Windows never paints an
+/// opaque black fallback rectangle behind the layered WebView2 host.
+fn class_background_brush() -> HBRUSH {
+    HBRUSH(ptr::null_mut())
 }
 
 /// Runs the helper.
@@ -466,9 +475,9 @@ fn run_helper() -> Result<(), String> {
         )
     }
     .map_err(|error| format!("creating overlay window failed: {error}"))?;
-    // Exclude the overlay from screen capture immediately upon creation,
-    // before it is shown or hosts the WebView2 child window.
-    let _ = apply_capture_affinity(overlay);
+    // Apply layered alpha right after creation; capture exclusion is applied
+    // after the window is actually shown in set_overlay_visible.
+    apply_layered_window_attributes(overlay);
     place_overlay(overlay);
 
     let registered_control_message = unsafe {
@@ -575,7 +584,10 @@ fn register_window_classes(
             hInstance: hinstance,
             hIcon: icon,
             hCursor: cursor,
-            hbrBackground: HBRUSH(ptr::null_mut()),
+            // Deliberately no class background brush (never BLACK_BRUSH):
+            // the WebView2 child paints the client area and WM_ERASEBKGND is
+            // handled without erasing.
+            hbrBackground: class_background_brush(),
             lpszMenuName: PCWSTR::null(),
             lpszClassName: PCWSTR(class_wide.as_ptr()),
             hIconSm: icon,
@@ -771,8 +783,12 @@ fn set_overlay_visible(visible: bool) {
         return;
     };
     if visible {
-        apply_capture_affinity(overlay);
+        apply_layered_window_attributes(overlay);
         focus_overlay(overlay);
+        apply_layered_window_attributes(overlay);
+        // Apply capture exclusion only after the host window is shown so DWM
+        // has a real layered surface to composite.
+        apply_capture_affinity(overlay);
         with_state(|state| state.overlay_visible = true);
         record_diagnostic(shared::DIAG_EVENT_OVERLAY_SHOW);
         check_overlay_placement(overlay);
@@ -963,31 +979,132 @@ fn check_zorder(overlay: HWND) {
     });
 }
 
-fn apply_capture_affinity(overlay: HWND) -> u32 {
-    for affinity in [WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE] {
-        if unsafe { SetWindowDisplayAffinity(overlay, affinity) }.is_ok() {
-            let mut applied = WDA_NONE.0;
-            if unsafe { GetWindowDisplayAffinity(overlay, &mut applied) }.is_ok()
-                && applied == affinity.0
-            {
-                return applied;
+/// Keeps the overlay host styled as a fully opaque layered window. The
+/// explicit full alpha lets DWM composite the capture-excluded surface without
+/// a black fallback rectangle in screenshots.
+fn apply_layered_window_attributes(overlay: HWND) -> bool {
+    let ex_style = unsafe { GetWindowLongPtrW(overlay, GWL_EXSTYLE) as u32 };
+    if ex_style & WS_EX_LAYERED.0 == 0 {
+        unsafe {
+            SetLastError(WIN32_ERROR(0));
+            let previous =
+                SetWindowLongPtrW(overlay, GWL_EXSTYLE, (ex_style | WS_EX_LAYERED.0) as isize);
+            if previous == 0 {
+                let last_error = GetLastError();
+                if last_error.0 != 0 {
+                    record_diagnostic_with_detail(
+                        shared::DIAG_EVENT_OVERLAY_SHOW,
+                        &format!(
+                            "SetWindowLongPtrW(WS_EX_LAYERED) failed last_error={}",
+                            last_error.0
+                        ),
+                    );
+                    return false;
+                }
             }
-            return applied;
         }
     }
-    WDA_NONE.0
+
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+    }
+    match unsafe { SetLayeredWindowAttributes(overlay, COLORREF(0), 255, LWA_ALPHA) } {
+        Ok(()) => true,
+        Err(error) => {
+            let last_error = unsafe { GetLastError() };
+            record_diagnostic_with_detail(
+                shared::DIAG_EVENT_OVERLAY_SHOW,
+                &format!(
+                    "SetLayeredWindowAttributes failed error={error} last_error={}",
+                    last_error.0
+                ),
+            );
+            false
+        }
+    }
+}
+
+fn apply_capture_affinity(overlay: HWND) -> u32 {
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+    }
+    match unsafe { SetWindowDisplayAffinity(overlay, WDA_EXCLUDEFROMCAPTURE) } {
+        Ok(()) => {
+            let mut applied = WDA_NONE.0;
+            unsafe {
+                SetLastError(WIN32_ERROR(0));
+            }
+            match unsafe { GetWindowDisplayAffinity(overlay, &mut applied) } {
+                Ok(()) => {
+                    if applied == WDA_EXCLUDEFROMCAPTURE.0 {
+                        record_diagnostic_with_detail(
+                            shared::DIAG_EVENT_CAPTURE_EXCLUDED,
+                            &format!("WDA_EXCLUDEFROMCAPTURE affinity=0x{applied:08X}"),
+                        );
+                    } else {
+                        record_diagnostic_with_detail(
+                            shared::DIAG_EVENT_CAPTURE_VISIBLE,
+                            &format!("GetWindowDisplayAffinity returned 0x{applied:08X}"),
+                        );
+                    }
+                    applied
+                }
+                Err(error) => {
+                    let last_error = unsafe { GetLastError() };
+                    record_diagnostic_with_detail(
+                        shared::DIAG_EVENT_CAPTURE_VISIBLE,
+                        &format!(
+                            "GetWindowDisplayAffinity failed error={error} last_error={}",
+                            last_error.0
+                        ),
+                    );
+                    applied
+                }
+            }
+        }
+        Err(error) => {
+            let last_error = unsafe { GetLastError() };
+            record_diagnostic_with_detail(
+                shared::DIAG_EVENT_CAPTURE_VISIBLE,
+                &format!(
+                    "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed error={error} last_error={}",
+                    last_error.0
+                ),
+            );
+            WDA_NONE.0
+        }
+    }
 }
 
 fn check_capture_affinity(overlay: HWND) {
     record_diagnostic(shared::DIAG_EVENT_CAPTURE_CHECK);
     let mut affinity = WDA_NONE.0;
-    let ok = unsafe { GetWindowDisplayAffinity(overlay, &mut affinity) }.is_ok();
-    let excluded = ok && affinity != WDA_NONE.0;
-    record_diagnostic(if excluded {
-        shared::DIAG_EVENT_CAPTURE_EXCLUDED
-    } else {
-        shared::DIAG_EVENT_CAPTURE_VISIBLE
-    });
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+    }
+    match unsafe { GetWindowDisplayAffinity(overlay, &mut affinity) } {
+        Ok(()) => {
+            let excluded = affinity == WDA_EXCLUDEFROMCAPTURE.0;
+            record_diagnostic_with_detail(
+                if excluded {
+                    shared::DIAG_EVENT_CAPTURE_EXCLUDED
+                } else {
+                    shared::DIAG_EVENT_CAPTURE_VISIBLE
+                },
+                &format!("affinity=0x{affinity:08X}"),
+            );
+        }
+        Err(error) => {
+            let last_error = unsafe { GetLastError() };
+            record_diagnostic_with_detail(
+                shared::DIAG_EVENT_CAPTURE_VISIBLE,
+                &format!(
+                    "GetWindowDisplayAffinity failed error={error} last_error={}",
+                    last_error.0
+                ),
+            );
+        }
+    }
 }
 
 fn paint_overlay(hwnd: HWND) {
@@ -1473,6 +1590,8 @@ unsafe extern "system" fn control_window_proc(
                 place_overlay(overlay);
                 webview::sync_bounds(overlay);
                 if visible {
+                    apply_layered_window_attributes(overlay);
+                    apply_capture_affinity(overlay);
                     check_overlay_placement(overlay);
                     check_zorder(overlay);
                 }
@@ -1579,6 +1698,8 @@ unsafe extern "system" fn overlay_window_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
+            apply_layered_window_attributes(hwnd);
+            apply_capture_affinity(hwnd);
             place_overlay(hwnd);
             webview::sync_bounds(hwnd);
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -1650,6 +1771,8 @@ mod tests {
         let ex_style = overlay_window_ex_style();
         assert_ne!(ex_style.0 & WS_EX_TOPMOST.0, 0);
         assert_ne!(ex_style.0 & WS_EX_TOOLWINDOW.0, 0);
+        assert_ne!(ex_style.0 & WS_EX_LAYERED.0, 0);
+        assert!(class_background_brush().0.is_null());
     }
 
     #[test]

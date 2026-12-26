@@ -737,7 +737,10 @@ fn json_js_string(text: &str) -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// Builds the JavaScript call that inserts text through the bridge.
+/// Builds the JavaScript call that inserts text through the bridge for the
+/// local readiness diagnostic page. Runtime keyboard input is handled natively
+/// by WebView2 and is never forwarded from the Win32 keyboard hook.
+#[allow(dead_code)]
 pub(crate) fn js_insert_text(text: &str) -> String {
     format!(
         "window.{} && window.{}.insert({});",
@@ -778,15 +781,6 @@ pub(crate) fn js_scroll_page(delta: i32) -> String {
         shared::WEBVIEW2_BRIDGE_OBJECT,
         delta
     )
-}
-
-/// Forwards text captured from the active overlay's keyboard/clipboard hook
-/// into the WebView2 bridge. Does nothing while the overlay is inactive.
-pub(crate) fn forward_text(text: &str) -> bool {
-    if text.is_empty() || !super::input::overlay_active() {
-        return false;
-    }
-    execute_bridge_js(&js_insert_text(text))
 }
 
 #[allow(dead_code)]
@@ -1293,10 +1287,9 @@ mod tests {
     }
 
     #[test]
-    fn forwarding_is_ignored_while_overlay_is_inactive() {
+    fn keyboard_text_forwarding_is_not_part_of_runtime_bridge() {
         super::super::input::uninstall_hook();
         assert!(!overlay_active_for_test());
-        assert!(!forward_text("ignored"));
     }
 
     fn overlay_active_for_test() -> bool {
