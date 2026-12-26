@@ -37,10 +37,10 @@ html,
 body {
   margin: 0;
   min-height: 100%;
+  background: transparent !important;
 }
 
 body {
-  background: rgba(var(--bg-rgb), var(--app-opacity, 1));
   color: var(--text);
   font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
   font-size: 15px;
@@ -90,8 +90,10 @@ code {
 
 .app-shell {
   width: min(1120px, 100%);
+  min-height: 100vh;
   margin: 0 auto;
   padding: 28px 20px 20px;
+  background: rgba(var(--bg-rgb), var(--app-opacity, 1));
 }
 
 .topbar {
@@ -226,25 +228,31 @@ code {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
-  padding: 0;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  background: rgba(var(--surface-strong-rgb), var(--app-opacity, 1));
-  color: var(--text);
+  min-width: 30px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid #A8A291;
+  border-radius: 7px;
+  background: #FFFFFF;
+  color: #171915;
+  box-shadow: 0 1px 1px rgba(29, 29, 29, 0.1);
   font: inherit;
   font-size: 1.05rem;
+  font-weight: 700;
   line-height: 1;
   cursor: pointer;
 }
 
 .window-button:hover {
-  background: rgba(240, 238, 226, var(--app-opacity, 1));
+  border-color: #7C7768;
+  background: #ECE9DD;
+  color: #000000;
 }
 
 .window-button:active {
-  background: rgba(231, 228, 213, var(--app-opacity, 1));
+  border-color: #615D51;
+  background: #DDD8C8;
+  color: #000000;
 }
 
 .window-button:focus-visible {
@@ -271,7 +279,7 @@ code {
   padding: 3px 8px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: rgba(var(--surface-strong-rgb), var(--app-opacity, 1));
+  background: var(--surface-strong);
   color: var(--muted);
   font-size: 0.75rem;
   font-weight: 600;
@@ -280,7 +288,7 @@ code {
 
 .tag.is-online {
   border-color: #C9D9CD;
-  background: rgba(var(--accent-soft-rgb), var(--app-opacity, 1));
+  background: var(--accent-soft);
   color: var(--accent);
 }
 
@@ -291,7 +299,7 @@ code {
   padding: 3px 8px;
   border: 1px solid #E4C7BF;
   border-radius: 6px;
-  background: rgba(var(--danger-soft-rgb), var(--app-opacity, 1));
+  background: var(--danger-soft);
   color: var(--danger);
   font-size: 0.75rem;
   font-weight: 650;
@@ -354,7 +362,7 @@ code {
   padding: 8px 10px;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
-  background: rgba(var(--surface-strong-rgb), var(--app-opacity, 1));
+  background: var(--surface-strong);
   color: var(--text);
   font: inherit;
   font-size: 0.9rem;
@@ -454,7 +462,7 @@ input[type="range"]:disabled {
 
 .toggle-button[aria-pressed="true"] {
   border-color: var(--accent);
-  background: rgba(var(--accent-soft-rgb), var(--app-opacity, 1));
+  background: var(--accent-soft);
   color: var(--accent);
   font-weight: 650;
 }
@@ -540,7 +548,7 @@ input[type="range"]:disabled {
   height: 38px;
   border: 1px solid var(--border);
   border-radius: 50%;
-  background: rgba(var(--accent-soft-rgb), var(--app-opacity, 1));
+  background: var(--accent-soft);
   color: var(--accent);
   font-size: 0.8rem;
   font-weight: 700;
@@ -550,7 +558,7 @@ input[type="range"]:disabled {
 .edit-user-form {
   padding: 14px 20px;
   border-bottom: 1px solid var(--border);
-  background: rgba(247, 245, 236, var(--chat-opacity, 1));
+  background: #F7F5EC;
 }
 
 .edit-form-grid {
@@ -639,7 +647,7 @@ input[type="range"]:disabled {
   padding: 10px 12px;
   border: 1px solid var(--border-strong);
   border-radius: 9px;
-  background: rgba(var(--surface-strong-rgb), var(--chat-opacity, 1));
+  background: var(--surface-strong);
   color: var(--text);
   font: inherit;
   resize: vertical;
@@ -677,7 +685,7 @@ input[type="range"]:disabled {
   color: var(--accent);
 }
 
-/* Buttons */
+/* Buttons stay crisp and are never faded by App Opacity. */
 .button {
   display: inline-flex;
   align-items: center;
@@ -686,7 +694,7 @@ input[type="range"]:disabled {
   padding: 8px 13px;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
-  background: rgba(var(--surface-strong-rgb), var(--app-opacity, 1));
+  background: var(--surface-strong);
   color: var(--text);
   font: inherit;
   font-size: 0.88rem;
@@ -695,16 +703,16 @@ input[type="range"]:disabled {
 }
 
 .button:hover {
-  background: rgba(240, 238, 226, var(--app-opacity, 1));
+  background: #F0EEE2;
 }
 
 .button:active {
-  background: rgba(231, 228, 213, var(--app-opacity, 1));
+  background: #E7E4D5;
 }
 
 .button.primary {
   border-color: var(--accent);
-  background: rgba(var(--accent-rgb), var(--app-opacity, 1));
+  background: var(--accent);
   color: #FFFFFF;
 }
 
@@ -714,12 +722,12 @@ input[type="range"]:disabled {
 
 .button.danger {
   border-color: #E4C7BF;
-  background: rgba(var(--danger-soft-rgb), var(--app-opacity, 1));
+  background: var(--danger-soft);
   color: var(--danger);
 }
 
 .button.danger:hover {
-  background: rgba(241, 220, 214, var(--app-opacity, 1));
+  background: #F1DCD6;
 }
 
 .button.small {
@@ -731,43 +739,6 @@ input[type="range"]:disabled {
 .button:disabled {
   cursor: default;
   opacity: 0.65;
-}
-
-/* Keep every surface inside the chat card tied to Chat Opacity only. */
-.chat-card .avatar {
-  background: rgba(var(--accent-soft-rgb), var(--chat-opacity, 1));
-}
-
-.chat-card .tag {
-  background: rgba(var(--surface-strong-rgb), var(--chat-opacity, 1));
-}
-
-.chat-card .tag.is-online {
-  background: rgba(var(--accent-soft-rgb), var(--chat-opacity, 1));
-}
-
-.chat-card .button {
-  background: rgba(var(--surface-strong-rgb), var(--chat-opacity, 1));
-}
-
-.chat-card .button:hover {
-  background: rgba(240, 238, 226, var(--chat-opacity, 1));
-}
-
-.chat-card .button.primary {
-  background: rgba(var(--accent-rgb), var(--chat-opacity, 1));
-}
-
-.chat-card .button.primary:hover {
-  background: var(--accent-hover);
-}
-
-.chat-card .button.danger {
-  background: rgba(var(--danger-soft-rgb), var(--chat-opacity, 1));
-}
-
-.chat-card .field input {
-  background: rgba(var(--surface-strong-rgb), var(--chat-opacity, 1));
 }
 
 /* Users sidebar */
@@ -806,12 +777,12 @@ input[type="range"]:disabled {
 }
 
 .person-item:hover {
-  background: rgba(243, 241, 230, var(--app-opacity, 1));
+  background: #F3F1E6;
 }
 
 .person-item.is-active {
   border-color: #C9D9CD;
-  background: rgba(var(--accent-soft-rgb), var(--app-opacity, 1));
+  background: var(--accent-soft);
 }
 
 .person-main {
@@ -869,7 +840,7 @@ input[type="range"]:disabled {
   padding: 1px 5px;
   border: 1px solid #E4C7BF;
   border-radius: 5px;
-  background: rgba(var(--danger-soft-rgb), var(--app-opacity, 1));
+  background: var(--danger-soft);
   color: var(--danger);
   font-size: 0.68rem;
   font-weight: 650;

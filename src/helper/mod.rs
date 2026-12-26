@@ -20,16 +20,17 @@ use windows::Win32::Foundation::{
     COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
     POINT, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DT_CENTER, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetMonitorInfoW, HBRUSH, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, DT_CENTER, DT_WORDBREAK, DrawTextW, EndPaint, GetMonitorInfoW, HBRUSH,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
@@ -1040,7 +1041,37 @@ fn apply_layered_window_attributes(overlay: HWND) -> bool {
     let alpha = UI_STATE
         .with(|cell| cell.borrow().as_ref().map(|state| state.overlay_alpha))
         .unwrap_or(255);
-    apply_layered_window_attributes_with_alpha(overlay, alpha)
+    let layered = apply_layered_window_attributes_with_alpha(overlay, alpha);
+    let transparent = apply_dwm_transparency(overlay);
+    layered && transparent
+}
+
+/// Gives DWM a fully extended sheet-of-glass frame so pixels composited by the
+/// transparent WebView2 controller reveal the desktop instead of an opaque
+/// host background. The host class registers no background brush and paints no
+/// opaque fill, so app opacity is rendered only by the page's translucent CSS
+/// surfaces.
+fn dwm_transparent_margins() -> MARGINS {
+    MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    }
+}
+
+fn apply_dwm_transparency(overlay: HWND) -> bool {
+    let margins = dwm_transparent_margins();
+    match unsafe { DwmExtendFrameIntoClientArea(overlay, &margins) } {
+        Ok(()) => true,
+        Err(error) => {
+            record_diagnostic_with_detail(
+                shared::DIAG_EVENT_OVERLAY_SHOW,
+                &format!("DwmExtendFrameIntoClientArea failed error={error}"),
+            );
+            false
+        }
+    }
 }
 
 /// Handles the live app-opacity value sent from the overlay page through the
@@ -1187,26 +1218,28 @@ fn check_capture_affinity(overlay: HWND) {
 }
 
 fn paint_overlay(hwnd: HWND) {
-    let status = with_state(|state| state.status.clone()).unwrap_or_default();
     unsafe {
         let mut paint = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut paint);
-        let mut client = RECT::default();
-        let _ = GetClientRect(hwnd, &mut client);
-        let background = CreateSolidBrush(COLORREF(0x0018_1A1C));
-        FillRect(hdc, &client, background);
-        let _ = DeleteObject(HGDIOBJ(background.0));
-
-        let mut text_rect = RECT {
-            left: client.left + OVERLAY_PAINT_RECT_MARGIN,
-            top: client.top + OVERLAY_PAINT_RECT_MARGIN,
-            right: client.right - OVERLAY_PAINT_RECT_MARGIN,
-            bottom: client.bottom - OVERLAY_PAINT_RECT_MARGIN,
-        };
-        let mut text = wide_string(&status);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(0x00F0_F0F0));
-        DrawTextW(hdc, &mut text, &mut text_rect, DT_CENTER | DT_WORDBREAK);
+        // Never fill the client area: the host is a DWM glass frame backed by
+        // a transparent WebView2 controller, so the desktop shows through.
+        // Status text is a fallback only; painting it behind an active
+        // transparent WebView2 child would bleed through the page.
+        if !webview::is_ready() {
+            let status = with_state(|state| state.status.clone()).unwrap_or_default();
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let mut text_rect = RECT {
+                left: client.left + OVERLAY_PAINT_RECT_MARGIN,
+                top: client.top + OVERLAY_PAINT_RECT_MARGIN,
+                right: client.right - OVERLAY_PAINT_RECT_MARGIN,
+                bottom: client.bottom - OVERLAY_PAINT_RECT_MARGIN,
+            };
+            let mut text = wide_string(&status);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLORREF(0x00F0_F0F0));
+            DrawTextW(hdc, &mut text, &mut text_rect, DT_CENTER | DT_WORDBREAK);
+        }
         let _ = EndPaint(hwnd, &paint);
     }
 }
@@ -1852,6 +1885,11 @@ mod tests {
         assert_ne!(ex_style.0 & WS_EX_TOOLWINDOW.0, 0);
         assert_ne!(ex_style.0 & WS_EX_LAYERED.0, 0);
         assert!(class_background_brush().0.is_null());
+        let margins = dwm_transparent_margins();
+        assert_eq!(margins.cxLeftWidth, -1);
+        assert_eq!(margins.cxRightWidth, -1);
+        assert_eq!(margins.cyTopHeight, -1);
+        assert_eq!(margins.cyBottomHeight, -1);
     }
 
     #[test]
