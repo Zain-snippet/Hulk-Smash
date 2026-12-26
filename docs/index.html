@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Hulk-Smash v0.1.0 direct messages">
+  <meta name="description" content="Hulk-Smash v0.1.0 admin and direct messages">
   <title>Hulk-Smash v0.1.0</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -14,110 +14,201 @@
         <div class="brand-mark" aria-hidden="true">HS</div>
         <div>
           <h1>Hulk-Smash <span class="version">v0.1.0</span></h1>
-          <p class="subtitle">Direct messages</p>
+          <p class="subtitle" id="subtitleText">Admin &amp; direct messages</p>
         </div>
       </div>
-      <div class="status-pill" id="statusPill" role="status" aria-live="polite">
-        <span class="status-dot" aria-hidden="true"></span>
-        <span>Status: <strong id="statusText">Checking</strong></span>
+      <div class="topbar-actions">
+        <div class="user-chip" id="userChip" hidden>
+          <span class="avatar" id="userChipAvatar" aria-hidden="true">?</span>
+          <span class="user-chip-text">
+            <strong id="userChipName"></strong>
+            <span id="userChipRole"></span>
+          </span>
+        </div>
+        <button class="button" id="logoutButton" type="button" hidden>Log out</button>
+        <div class="status-pill" id="statusPill" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span>Status: <strong id="statusText">Checking</strong></span>
+        </div>
       </div>
     </header>
 
-    <section class="card profile-bar" aria-label="Profile">
-      <div class="profile-summary" id="profileSummary" hidden>
-        <div class="avatar profile-avatar" id="profileAvatar" aria-hidden="true">?</div>
-        <div class="profile-identity">
-          <div class="profile-name-row">
-            <h2 id="profileSummaryName">...</h2>
-            <span class="profile-handle" id="profileSummaryHandle"></span>
-          </div>
-          <p class="profile-note" id="profileSummaryNote"></p>
-        </div>
-        <button class="button" id="editProfileButton" type="button">Edit profile</button>
+    <section class="card login-card" id="loginScreen" aria-labelledby="loginHeading">
+      <div class="login-intro">
+        <h2 id="loginHeading">Sign in</h2>
+        <p class="card-note">Use the account provided by your administrator.</p>
       </div>
-
-      <form class="profile-form" id="profileForm" novalidate>
-        <div class="profile-form-heading">
-          <div>
-            <h2 id="profile-heading">Set up your profile</h2>
-            <p class="card-note">Saved in this browser. Others see your name, handle, and note.</p>
-          </div>
-          <span class="tag" id="profileModeTag">New profile</span>
-        </div>
-        <div class="profile-fields">
-          <label class="field">
-            <span class="field-label">Name <span class="required" aria-hidden="true">*</span></span>
-            <input id="profileName" name="name" type="text" maxlength="80" required autocomplete="nickname" placeholder="Your name">
-          </label>
-          <label class="field">
-            <span class="field-label">Handle</span>
-            <input id="profileHandle" name="handle" type="text" maxlength="48" autocomplete="off" placeholder="@handle (optional)">
-          </label>
-          <label class="field field-wide">
-            <span class="field-label">Note</span>
-            <input id="profileNote" name="note" type="text" maxlength="280" autocomplete="off" placeholder="Short note (optional)">
-          </label>
-          <div class="profile-actions">
-            <button class="button primary" id="saveProfileButton" type="submit">Save profile</button>
-            <button class="button" id="cancelProfileButton" type="button" hidden>Cancel</button>
-          </div>
+      <form class="login-form" id="loginForm" novalidate>
+        <label class="field">
+          <span class="field-label">Username</span>
+          <input id="loginUsername" name="username" type="text" maxlength="64" autocomplete="username" required>
+        </label>
+        <label class="field">
+          <span class="field-label">Password</span>
+          <input id="loginPassword" name="password" type="password" maxlength="256" autocomplete="current-password" required>
+        </label>
+        <div class="login-actions">
+          <button class="button primary" id="loginButton" type="submit">Sign in</button>
         </div>
       </form>
-      <p class="hint profile-hint" id="profileHint" role="status" aria-live="polite"></p>
+      <p class="hint" id="loginHint" role="status" aria-live="polite"></p>
     </section>
 
-    <main class="layout">
-      <section class="card chat-card" aria-labelledby="chatHeading">
-        <div class="chat-header">
-          <div class="chat-peer">
-            <button class="button back-button" id="backButton" type="button" hidden aria-label="Back to people">&larr; Back</button>
-            <div class="avatar chat-avatar" id="chatPeerAvatar" aria-hidden="true" hidden>?</div>
-            <div class="chat-title">
-              <h2 id="chatHeading">Direct messages</h2>
-              <p class="card-note" id="chatPeerMeta">Choose a person from the People directory.</p>
-            </div>
+    <div id="appView" hidden>
+      <section class="card opacity-bar" id="ownOpacityCard" aria-labelledby="ownOpacityTitle">
+        <div class="opacity-heading">
+          <div>
+            <h2 id="ownOpacityTitle">Opacity controls</h2>
+            <p class="card-note" id="ownOpacityNote">Adjust how the app and chat appear on this device.</p>
           </div>
-          <span class="tag" id="chatPeerStatus" hidden>Offline</span>
+          <span class="badge" id="ownLockBadge" hidden>Locked by admin</span>
         </div>
-
-        <div class="message-list" id="messageList" aria-live="polite" aria-label="Direct messages"></div>
-
-        <form class="composer" id="messageForm">
-          <label class="sr-only" for="messageInput">Message</label>
-          <textarea
-            id="messageInput"
-            name="message"
-            rows="2"
-            maxlength="2000"
-            placeholder="Select a person to start chatting..."
-            autocomplete="off"
-            disabled
-          ></textarea>
-          <div class="composer-footer">
-            <span class="hint" id="messageHint">Choose someone from the People directory first.</span>
-            <button class="button primary" id="sendButton" type="submit" disabled>Send</button>
-          </div>
-        </form>
+        <div class="opacity-controls">
+          <label class="opacity-control">
+            <span class="opacity-label">App Opacity <output id="ownAppOpacityValue">100%</output></span>
+            <input id="ownAppOpacity" type="range" min="20" max="100" step="1" value="100" aria-label="App opacity">
+          </label>
+          <label class="opacity-control">
+            <span class="opacity-label">Chat Opacity <output id="ownChatOpacityValue">100%</output></span>
+            <input id="ownChatOpacity" type="range" min="20" max="100" step="1" value="100" aria-label="Chat opacity">
+          </label>
+          <button class="button toggle-button" id="ownSyncButton" type="button" aria-pressed="false">Sync: Off</button>
+        </div>
+        <p class="hint" id="ownOpacityHint" role="status" aria-live="polite"></p>
       </section>
 
-      <aside class="side-column">
-        <section class="card people-card" aria-labelledby="people-heading">
-          <div class="card-header">
-            <div>
-              <h2 id="people-heading">People</h2>
-              <p class="card-note">Click someone to open a direct 1-on-1 chat.</p>
+      <main class="layout user-layout" id="userView" hidden>
+        <section class="card chat-card" aria-labelledby="userChatHeading">
+          <div class="chat-header">
+            <div class="chat-peer">
+              <div class="avatar chat-avatar" id="userChatAvatar" aria-hidden="true">A</div>
+              <div class="chat-title">
+                <h2 id="userChatHeading">Admin</h2>
+                <p class="card-note" id="userChatMeta">Direct 1-on-1 chat with the administrator</p>
+              </div>
             </div>
-            <span class="tag" id="peopleCount">0 online</span>
+            <span class="tag is-online">Admin</span>
           </div>
-          <div class="people-list" id="peopleList" aria-live="polite"></div>
-          <p class="sync-note" id="syncNote" role="status" aria-live="polite">Connecting...</p>
+          <div class="message-list" id="userMessageList" aria-live="polite" aria-label="Direct messages with admin"></div>
+          <form class="composer" id="userMessageForm">
+            <label class="sr-only" for="userMessageInput">Message</label>
+            <textarea id="userMessageInput" rows="2" maxlength="8000" placeholder="Write a message to the admin..." autocomplete="off"></textarea>
+            <div class="composer-footer">
+              <span class="hint" id="userMessageHint">Send a direct message to the admin.</span>
+              <button class="button primary" id="userSendButton" type="submit">Send</button>
+            </div>
+          </form>
         </section>
-      </aside>
-    </main>
+      </main>
+
+      <main class="layout admin-layout" id="adminView" hidden>
+        <section class="card chat-card" aria-labelledby="adminChatHeading">
+          <div class="chat-header admin-chat-header">
+            <div class="chat-peer">
+              <div class="avatar chat-avatar" id="adminChatAvatar" aria-hidden="true" hidden>?</div>
+              <div class="chat-title">
+                <h2 id="adminChatHeading">Direct messages</h2>
+                <p class="card-note" id="adminChatMeta">Select a user to open their direct chat.</p>
+              </div>
+            </div>
+            <div class="chat-header-actions">
+              <button class="button small" id="editUserButton" type="button" hidden>Edit</button>
+              <button class="button small danger" id="removeUserButton" type="button" hidden>Remove</button>
+            </div>
+          </div>
+          <form class="edit-user-form" id="editUserForm" hidden>
+            <div class="edit-form-grid">
+              <label class="field">
+                <span class="field-label">Display name</span>
+                <input id="editDisplayName" type="text" maxlength="80" autocomplete="off" required>
+              </label>
+              <label class="field">
+                <span class="field-label">Username</span>
+                <input id="editUsername" type="text" maxlength="64" autocomplete="off" required>
+              </label>
+              <label class="field">
+                <span class="field-label">New password <span class="field-hint-inline">(optional)</span></span>
+                <input id="editPassword" type="password" maxlength="256" autocomplete="new-password" placeholder="Leave blank to keep current">
+              </label>
+            </div>
+            <div class="edit-form-actions">
+              <button class="button primary small" id="saveEditUserButton" type="submit">Save</button>
+              <button class="button small" id="cancelEditUserButton" type="button">Cancel</button>
+            </div>
+            <p class="hint" id="editUserHint" role="status" aria-live="polite"></p>
+          </form>
+          <div class="message-list" id="adminMessageList" aria-live="polite" aria-label="Direct messages"></div>
+          <form class="composer" id="adminMessageForm">
+            <label class="sr-only" for="adminMessageInput">Message</label>
+            <textarea id="adminMessageInput" rows="2" maxlength="8000" placeholder="Select a user to start chatting..." autocomplete="off" disabled></textarea>
+            <div class="composer-footer">
+              <span class="hint" id="adminMessageHint">Select a user to start chatting.</span>
+              <button class="button primary" id="adminSendButton" type="submit" disabled>Send</button>
+            </div>
+          </form>
+        </section>
+
+        <aside class="side-column">
+          <section class="card opacity-card" id="remoteOpacityCard" hidden aria-labelledby="remoteOpacityTitle">
+            <div class="opacity-heading">
+              <div>
+                <h2 id="remoteOpacityTitle">User Opacity</h2>
+                <p class="card-note" id="remoteOpacityNote">Controls apply live to the selected user.</p>
+              </div>
+              <span class="badge" id="remoteLockBadge" hidden>Locked</span>
+            </div>
+            <div class="opacity-controls remote-opacity-controls">
+              <label class="opacity-control">
+                <span class="opacity-label">App Opacity <output id="remoteAppOpacityValue">100%</output></span>
+                <input id="remoteAppOpacity" type="range" min="20" max="100" step="1" value="100" aria-label="Selected user app opacity">
+              </label>
+              <label class="opacity-control">
+                <span class="opacity-label">Chat Opacity <output id="remoteChatOpacityValue">100%</output></span>
+                <input id="remoteChatOpacity" type="range" min="20" max="100" step="1" value="100" aria-label="Selected user chat opacity">
+              </label>
+              <div class="opacity-toggle-row">
+                <button class="button toggle-button" id="remoteSyncButton" type="button" aria-pressed="false">Sync: Off</button>
+                <button class="button toggle-button" id="remoteLockButton" type="button" aria-pressed="false">Lock user controls: Off</button>
+              </div>
+            </div>
+            <p class="hint" id="remoteOpacityHint" role="status" aria-live="polite"></p>
+          </section>
+
+          <section class="card users-card" aria-labelledby="usersHeading">
+            <div class="card-header">
+              <div>
+                <h2 id="usersHeading">Users</h2>
+                <p class="card-note">Manage accounts and open direct chats.</p>
+              </div>
+              <span class="tag" id="usersCount">0 users</span>
+            </div>
+            <div class="people-list" id="adminUserList" aria-live="polite"></div>
+            <form class="add-user-form" id="addUserForm" novalidate>
+              <h3>Add User</h3>
+              <label class="field">
+                <span class="field-label">Display name</span>
+                <input id="addDisplayName" type="text" maxlength="80" autocomplete="off" required>
+              </label>
+              <label class="field">
+                <span class="field-label">Username</span>
+                <input id="addUsername" type="text" maxlength="64" autocomplete="off" required>
+              </label>
+              <label class="field">
+                <span class="field-label">Password</span>
+                <input id="addPassword" type="password" maxlength="256" autocomplete="new-password" required>
+              </label>
+              <button class="button primary" id="addUserButton" type="submit">Add User</button>
+              <p class="hint" id="addUserHint" role="status" aria-live="polite"></p>
+            </form>
+            <p class="sync-note" id="adminSyncNote" role="status" aria-live="polite">Connecting...</p>
+          </section>
+        </aside>
+      </main>
+    </div>
 
     <footer class="footer">
       <span>Hulk-Smash v0.1.0</span>
-      <span id="footerNote">Direct messages powered by the live Hulk-Smash backend.</span>
+      <span id="footerNote">Admin &amp; direct messages powered by the live Hulk-Smash backend.</span>
     </footer>
   </div>
 

@@ -609,13 +609,14 @@ fn show_download_prompt(message: &str) {
 }
 
 /// Bridge message posted by the local readiness page or assistant page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BridgeMessage {
     Ready { title: String },
     TypingCheck { ok: bool, text: String },
     Read { text: String },
     Sent { text: String },
     Error { message: String },
+    SetAppOpacity { value: f64 },
     Unknown,
 }
 
@@ -655,6 +656,10 @@ pub(crate) fn parse_bridge_message(json: &str) -> BridgeMessage {
         Some("error") => BridgeMessage::Error {
             message: string_field(object.get("message")),
         },
+        Some("set_app_opacity") => match object.get("value").and_then(serde_json::Value::as_f64) {
+            Some(value) if value.is_finite() => BridgeMessage::SetAppOpacity { value },
+            _ => BridgeMessage::Unknown,
+        },
         _ => BridgeMessage::Unknown,
     }
 }
@@ -682,6 +687,9 @@ fn handle_bridge_message(json: &str) {
         BridgeMessage::Sent { .. } => record_diagnostic(shared::DIAG_EVENT_WEBVIEW_SENT),
         BridgeMessage::Error { .. } => {
             record_diagnostic(shared::DIAG_EVENT_WEBVIEW_BRIDGE_ERROR);
+        }
+        BridgeMessage::SetAppOpacity { value } => {
+            super::apply_overlay_opacity(value);
         }
         BridgeMessage::Unknown => {}
     }
@@ -1239,6 +1247,22 @@ mod tests {
             BridgeMessage::Error {
                 message: "boom".to_owned()
             }
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"set_app_opacity","value":0.55}"#),
+            BridgeMessage::SetAppOpacity { value: 0.55 }
+        );
+        assert_eq!(
+            parse_bridge_message(r#""{\"type\":\"set_app_opacity\",\"value\":0.4}""#),
+            BridgeMessage::SetAppOpacity { value: 0.4 }
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"set_app_opacity"}"#),
+            BridgeMessage::Unknown
+        );
+        assert_eq!(
+            parse_bridge_message(r#"{"type":"set_app_opacity","value":"0.5"}"#),
+            BridgeMessage::Unknown
         );
         assert_eq!(parse_bridge_message("not json"), BridgeMessage::Unknown);
         assert_eq!(

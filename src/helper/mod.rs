@@ -267,6 +267,7 @@ struct UiState {
     tray_icon: windows::Win32::UI::WindowsAndMessaging::HICON,
     tray_added: bool,
     overlay_visible: bool,
+    overlay_alpha: u8,
     timer_active: bool,
     registered_control_message: u32,
     hotkeys: Vec<i32>,
@@ -504,6 +505,7 @@ fn run_helper() -> Result<(), String> {
             tray_icon: icon,
             tray_added,
             overlay_visible: false,
+            overlay_alpha: 255,
             timer_active: false,
             registered_control_message,
             hotkeys: Vec::new(),
@@ -983,6 +985,30 @@ fn check_zorder(overlay: HWND) {
 /// explicit full alpha lets DWM composite the capture-excluded surface without
 /// a black fallback rectangle in screenshots.
 fn apply_layered_window_attributes(overlay: HWND) -> bool {
+    let alpha = UI_STATE
+        .with(|cell| cell.borrow().as_ref().map(|state| state.overlay_alpha))
+        .unwrap_or(255);
+    apply_layered_window_attributes_with_alpha(overlay, alpha)
+}
+
+/// Applies the live app-opacity value sent from the overlay page through the
+/// WebView2 bridge (`{"type":"set_app_opacity","value":0.2..1.0}`).
+pub(crate) fn apply_overlay_opacity(value: f64) {
+    if !value.is_finite() {
+        return;
+    }
+    let value = value.clamp(0.2, 1.0);
+    let alpha = (value * 255.0).round() as u8;
+    let Some(overlay) = with_state(|state| {
+        state.overlay_alpha = alpha;
+        state.overlay
+    }) else {
+        return;
+    };
+    let _ = apply_layered_window_attributes_with_alpha(overlay, alpha);
+}
+
+fn apply_layered_window_attributes_with_alpha(overlay: HWND, alpha: u8) -> bool {
     let ex_style = unsafe { GetWindowLongPtrW(overlay, GWL_EXSTYLE) as u32 };
     if ex_style & WS_EX_LAYERED.0 == 0 {
         unsafe {
@@ -1008,7 +1034,7 @@ fn apply_layered_window_attributes(overlay: HWND) -> bool {
     unsafe {
         SetLastError(WIN32_ERROR(0));
     }
-    match unsafe { SetLayeredWindowAttributes(overlay, COLORREF(0), 255, LWA_ALPHA) } {
+    match unsafe { SetLayeredWindowAttributes(overlay, COLORREF(0), alpha, LWA_ALPHA) } {
         Ok(()) => true,
         Err(error) => {
             let last_error = unsafe { GetLastError() };
